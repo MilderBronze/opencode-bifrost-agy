@@ -1,0 +1,154 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { AcpClient, type AcpPermissionRequestParams, type AcpProcess, type AcpUpdateParams } from "./acp.ts";
+
+function fakeSpawn() {
+  let outCtrl!: ReadableStreamDefaultController<Uint8Array>;
+  let errCtrl!: ReadableStreamDefaultController<Uint8Array>;
+  let resolveExit!: (code: number | null) => void;
+  const enc = new TextEncoder();
+  const written: string[] = [];
+  let killed = false;
+
+  const finish = (code: number | null = 0) => {
+    try { outCtrl.close(); } catch {}
+    try { errCtrl.close(); } catch {}
+    resolveExit(code);
+  };
+
+  const proc: AcpProcess = {
+    stdin: { write: (s) => written.push(s), end: () => {} },
+    stdout: new ReadableStream({ start: (c) => { outCtrl = c; } }),
+    stderr: new ReadableStream({ start: (c) => { errCtrl = c; } }),
+    exited: new Promise((r) => { resolveExit = r; }),
+    kill: () => { killed = true; finish(null); },
+  };
+
+  return {
+    spawn: () => proc,
+    pushStdout: (s: string) => outCtrl.enqueue(enc.encode(s)),
+    pushStderr: (s: string) => errCtrl.enqueue(enc.encode(s)),
+    finish,
+    wasKilled: () => killed,
+    sent: () => written.join("").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>),
+  };
+}
+
+describe("AcpClient", () => {
+  it("handles chunked lines, multi-line chunks, and out-of-order responses", async () => {
+    const fake = fakeSpawn();
+    const client = new AcpClient({ cwd: "/tmp/proj", spawn: fake.spawn });
+
+    const p1 = client.request<{ n: number }>("first", { a: 1 });
+    const p2 = client.request<{ n: number }>("second", { b: 2 });
+    fake.pushStdout('{"jsonrpc":"2.0","id":2,');
+    fake.pushStdout('"result":{"n":20}}\n{"jsonrpc":"2.0","id":1,"result":{"n":10}}\n');
+
+    assert.deepEqual(await p2, { n: 20 });
+    assert.deepEqual(await p1, { n: 10 });
+    await client.close();
+  });
+
+  it("rejects on JSON-RPC error responses", async () => {
+    const fake = fakeSpawn();
+    const client = new AcpClient({ cwd: "/tmp/proj", spawn: fake.spawn });
+
+    const p = client.request("session/new", {});
+    fake.pushStdout('{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Authentication required"}}\n');
+
+    await assert.rejects(p, /session\/new.*-32000.*Authentication required/);
+    await client.close();
+  });
+
+  it("routes session/update and session/request_permission", async () => {
+    const fake = fakeSpawn();
+    const updates: AcpUpdateParams[] = [];
+    const perms: AcpPermissionRequestParams[] = [];
+
+    const client = new AcpClient({
+      cwd: "/tmp/proj",
+      spawn: fake.spawn,
+      onUpdate: (u) => updates.push(u),
+      onPermissionRequest: async (req) => { perms.push(req); return "allow"; },
+    });
+
+    const p = client.prompt("s-1", "run tests");
+    fake.pushStdout(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: "s-1", update: { sessionUpdate: "agent_thought_chunk", content: { text: "thinking" } } },
+    }) + "\n");
+    fake.pushStdout(JSON.stringify({
+      jsonrpc: "2.0",
+      id: 99,
+      method: "session/request_permission",
+      params: {
+        sessionId: "s-1",
+        toolCall: { kind: "execute", name: "run_command", rawInput: { CommandLine: "pytest" } },
+        options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }],
+      },
+    }) + "\n");
+    await new Promise((r) => setTimeout(r, 10));
+    fake.pushStdout('{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}\n');
+
+    assert.equal((await p).stopReason, "end_turn");
+    assert.equal(updates[0].update.sessionUpdate, "agent_thought_chunk");
+    assert.equal(perms[0].toolCall.name, "run_command");
+    assert.deepEqual(fake.sent()[1], { jsonrpc: "2.0", id: 99, result: { outcome: { outcome: "selected", optionId: "allow" } } });
+    await client.close();
+  });
+
+  it("replies -32601 to unsupported server requests and forwards stderr", async () => {
+    const fake = fakeSpawn();
+    const stderr: string[] = [];
+    const client = new AcpClient({ cwd: "/tmp/proj", spawn: fake.spawn, onStderr: (l) => stderr.push(l) });
+
+    fake.pushStdout('not-json\n{"jsonrpc":"2.0","id":7,"method":"fs/read_text_file"}\n');
+    fake.pushStderr("warn\n");
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.equal((fake.sent()[0].error as { code: number }).code, -32601);
+    assert.ok(stderr.some((l) => l.includes("not-json")));
+    assert.ok(stderr.some((l) => l.includes("warn")));
+    await client.close();
+  });
+
+  it("rejects in-flight and subsequent requests after unexpected exit", async () => {
+    const fake = fakeSpawn();
+    const client = new AcpClient({ cwd: "/tmp/proj", spawn: fake.spawn });
+
+    const pending = client.request("initialize", {});
+    fake.finish(1);
+
+    await assert.rejects(pending, /exited.*1/i);
+    await assert.rejects(client.request("session/new", {}), /closed|exited/i);
+  });
+
+  it("sends ACP lifecycle payloads and kills process on close", async () => {
+    const fake = fakeSpawn();
+    const client = new AcpClient({ cwd: "/tmp/proj", spawn: fake.spawn });
+
+    const pInit = client.initialize();
+    fake.pushStdout('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n');
+    await pInit;
+
+    const pNew = client.newSession();
+    fake.pushStdout('{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-42"}}\n');
+    await pNew;
+
+    const pCfg = client.setConfigOption("s-42", "model", "gemini-3.8-flash-low");
+    fake.pushStdout('{"jsonrpc":"2.0","id":3,"result":{}}\n');
+    await pCfg;
+
+    client.notify("session/cancel", { sessionId: "s-42" });
+
+    const sent = fake.sent();
+    assert.equal(sent[0].method, "initialize");
+    assert.deepEqual(sent[1].params, { cwd: "/tmp/proj", mcpServers: [] });
+    assert.deepEqual(sent[2].params, { sessionId: "s-42", configId: "model", value: "gemini-3.8-flash-low" });
+    assert.deepEqual(sent[3], { jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s-42" } });
+
+    await client.close();
+    assert.equal(fake.wasKilled(), true);
+  });
+});

@@ -4,6 +4,7 @@ import {
   AcpClient,
   AcpSessionManager,
   createAcpSseStream,
+  decidePermission,
   type AcpPermissionRequestParams,
   type AcpProcess,
   type AcpUpdateParams,
@@ -347,5 +348,60 @@ describe("AcpSessionManager", () => {
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(mgr.lookup("hash-turn2"), undefined);
     await mgr.closeAll();
+  });
+});
+
+describe("decidePermission", () => {
+  const options = [
+    { optionId: "allow", kind: "allow_once", name: "Allow" },
+    { optionId: "deny", kind: "reject_once", name: "Deny" },
+  ];
+
+  it("allows execute commands and in-workspace reads/edits", () => {
+    assert.equal(
+      decidePermission(
+        { sessionId: "s-1", toolCall: { kind: "execute", name: "run_command", rawInput: { CommandLine: "pytest" } }, options },
+        "/tmp/proj",
+      ),
+      "allow",
+    );
+    assert.equal(
+      decidePermission(
+        { sessionId: "s-1", toolCall: { kind: "read", name: "read_file", locations: [{ path: "/tmp/proj/src/a.ts" }] }, options },
+        "/tmp/proj",
+      ),
+      "allow",
+    );
+  });
+
+  it("denies outside-workspace reads, traversal, sibling prefix, and unknown kinds", () => {
+    assert.equal(
+      decidePermission(
+        { sessionId: "s-1", toolCall: { kind: "read", name: "read_file", rawInput: { Path: "/etc/passwd" } }, options },
+        "/tmp/proj",
+      ),
+      "deny",
+    );
+    assert.equal(
+      decidePermission(
+        { sessionId: "s-1", toolCall: { kind: "read", name: "read_file", locations: [{ path: "/tmp/proj/../secret.txt" }] }, options },
+        "/tmp/proj",
+      ),
+      "deny",
+    );
+    assert.equal(
+      decidePermission(
+        { sessionId: "s-1", toolCall: { kind: "read", name: "read_file", rawInput: { Path: "/tmp/proj2/file.txt" } }, options },
+        "/tmp/proj",
+      ),
+      "deny",
+    );
+    assert.equal(
+      decidePermission(
+        { sessionId: "s-1", toolCall: { kind: "other", name: "mystery" }, options },
+        "/tmp/proj",
+      ),
+      "deny",
+    );
   });
 });

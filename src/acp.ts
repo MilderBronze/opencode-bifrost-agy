@@ -1,3 +1,5 @@
+import { resolve } from "node:path";
+
 export interface AcpProcess {
   stdin: { write(data: string): unknown; flush?: () => void; end(): void };
   stdout: ReadableStream<Uint8Array>;
@@ -274,6 +276,7 @@ export interface AcpSseOptions {
   created: number;
   session?: AcpSession;
   keepAlive?: boolean;
+  onPermissionRequest?: AcpClientOptions["onPermissionRequest"];
   onFinish?: (info: {
     session: AcpSession;
     sessionId: string;
@@ -282,6 +285,30 @@ export interface AcpSseOptions {
     usage: ReturnType<typeof mapAcpUsage>;
     rawUsage: Record<string, unknown>;
   }) => Promise<void> | void;
+}
+
+export function decidePermission(req: AcpPermissionRequestParams, workspaceDir: string): string {
+  const allow = req.options.find((o) => o.kind?.startsWith("allow"));
+  const deny = req.options.find((o) => o.kind?.startsWith("reject")) ?? req.options[0];
+  if (!deny) throw new Error("Permission request contained no options");
+
+  const root = resolve(workspaceDir).replace(/\/+$/, "") || "/";
+  const paths: string[] = [];
+  for (const loc of req.toolCall.locations ?? []) {
+    if (typeof loc?.path === "string" && loc.path.trim()) paths.push(loc.path);
+  }
+  const raw = req.toolCall.rawInput;
+  for (const key of ["Path", "path"]) {
+    if (typeof raw?.[key] === "string" && (raw[key] as string).trim()) paths.push(raw[key] as string);
+  }
+
+  const outside = paths.some((p) => {
+    const abs = resolve(root, p);
+    return abs !== root && (root === "/" ? false : !abs.startsWith(root + "/"));
+  });
+  if (outside) return deny.optionId;
+  if (req.toolCall.kind === "execute" || paths.length > 0) return allow?.optionId ?? deny.optionId;
+  return deny.optionId;
 }
 
 export function mapAcpUsage(raw: Record<string, unknown> = {}) {
@@ -336,11 +363,7 @@ export function createAcpSseStream(opts: AcpSseOptions): ReadableStream<Uint8Arr
           agyBin: opts.agyBin,
           env: opts.env,
           spawn: opts.spawn,
-          onPermissionRequest(req) {
-            const deny = req.options.find((o) => o.kind?.startsWith("reject")) ?? req.options[0];
-            if (!deny) throw new Error("Permission request contained no options");
-            return deny.optionId;
-          },
+          onPermissionRequest: opts.onPermissionRequest ?? ((req) => decidePermission(req, opts.cwd)),
         });
       client.setUpdateHandler(onUpdate);
 

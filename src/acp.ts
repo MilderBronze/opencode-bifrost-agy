@@ -1,4 +1,5 @@
-import { resolve } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 
 export interface AcpProcess {
   stdin: { write(data: string): unknown; flush?: () => void; end(): void };
@@ -287,12 +288,21 @@ export interface AcpSseOptions {
   }) => Promise<void> | void;
 }
 
-export function decidePermission(req: AcpPermissionRequestParams, workspaceDir: string): string {
+export function decidePermission(
+  req: AcpPermissionRequestParams,
+  workspaceDir: string,
+  userHome: string = homedir(),
+): string {
   const allow = req.options.find((o) => o.kind?.startsWith("allow"));
   const deny = req.options.find((o) => o.kind?.startsWith("reject")) ?? req.options[0];
   if (!deny) throw new Error("Permission request contained no options");
 
   const root = resolve(workspaceDir).replace(/\/+$/, "") || "/";
+  const skillsRoots = [join(userHome, ".gemini", "skills"), join(userHome, ".gemini", "config", "skills")].map((p) =>
+    resolve(p).replace(/\/+$/, ""),
+  );
+  const inDir = (abs: string, dir: string) => abs === dir || (dir === "/" ? true : abs.startsWith(dir + "/"));
+
   const paths: string[] = [];
   for (const loc of req.toolCall.locations ?? []) {
     if (typeof loc?.path === "string" && loc.path.trim()) paths.push(loc.path);
@@ -304,7 +314,8 @@ export function decidePermission(req: AcpPermissionRequestParams, workspaceDir: 
 
   const outside = paths.some((p) => {
     const abs = resolve(root, p);
-    return abs !== root && (root === "/" ? false : !abs.startsWith(root + "/"));
+    if (inDir(abs, root)) return false;
+    return !(req.toolCall.kind === "read" && skillsRoots.some((dir) => inDir(abs, dir)));
   });
   if (outside) return deny.optionId;
   if (req.toolCall.kind === "execute" || paths.length > 0) return allow?.optionId ?? deny.optionId;

@@ -372,9 +372,33 @@ describe("decidePermission", () => {
       ),
       "allow",
     );
+    assert.equal(
+      decidePermission(
+        {
+          sessionId: "s-1",
+          toolCall: { kind: "read", name: "read_file", locations: [{ path: "/home/user/.gemini/skills/py/SKILL.md" }] },
+          options,
+        },
+        "/tmp/proj",
+        "/home/user",
+      ),
+      "allow",
+    );
   });
 
-  it("denies outside-workspace reads, traversal, sibling prefix, and unknown kinds", () => {
+  it("denies outside-workspace reads, skill edits, traversal, sibling prefix, and unknown kinds", () => {
+    assert.equal(
+      decidePermission(
+        {
+          sessionId: "s-1",
+          toolCall: { kind: "edit", name: "write_file", rawInput: { Path: "/home/user/.gemini/skills/py/SKILL.md" } },
+          options,
+        },
+        "/tmp/proj",
+        "/home/user",
+      ),
+      "deny",
+    );
     assert.equal(
       decidePermission(
         { sessionId: "s-1", toolCall: { kind: "read", name: "read_file", rawInput: { Path: "/etc/passwd" } }, options },

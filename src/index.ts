@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Agent, Integration, Model, Plugin, Provider } from "@opencode/plugin";
-import { createAcpSseStream } from "./acp.ts";
+import { AcpSessionManager, createAcpSseStream } from "./acp.ts";
 
 const makeProviderID = (id: string) => id as Provider.ID;
 const makeModelID = (id: string) => id as Model.ID;
@@ -240,6 +240,7 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
     .map((p) => resolve(p));
 
   const sessionMap = new Map<string, SessionEntry>();
+  const acpSessions = new AcpSessionManager();
   const auditRing: Array<Record<string, any>> = [];
   let modelCache: Record<string, string> = {};
   let modelCacheTs = 0;
@@ -1149,23 +1150,35 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
         });
       }
 
+      const prevAcpKey =
+        canonicalTurns.length >= 2 && canonicalTurns[canonicalTurns.length - 1][0] === "user"
+          ? hashPrefix(workspaceDir, canonicalTurns.slice(0, -1))
+          : "";
+      const existingAcpSession = prevAcpKey ? acpSessions.lookup(prevAcpKey) : undefined;
+      const acpPrompt = existingAcpSession ? canonicalTurns[canonicalTurns.length - 1][1] : prompt;
+
       const sseStream = createAcpSseStream({
         cwd: workspaceDir,
         agyBin,
         env: buildAgyEnv(),
         model: requestedModel,
         permissionMode: reqPermMode,
-        prompt,
+        prompt: acpPrompt,
         completionId,
         created,
-        async onFinish({ sessionId, responseText, stopReason, usage, rawUsage }) {
+        session: existingAcpSession,
+        keepAlive: true,
+        async onFinish({ session, sessionId, responseText, stopReason, usage, rawUsage }) {
+          if (responseText) {
+            acpSessions.save(session, hashPrefix(workspaceDir, [...canonicalTurns, ["assistant", responseText]]));
+          }
           const durationMs = Date.now() - startedMs;
           auditRing.push({
             timestamp: new Date().toISOString(),
             runtime: "in-process-opencode-plugin-acp",
             requested_model: requestedModel,
             conversation_id: sessionId,
-            resumed: false,
+            resumed: Boolean(existingAcpSession),
             workspace_dir: workspaceDir,
             workspace_source: workspaceSource,
             status: stopReason,
@@ -1179,7 +1192,7 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
             resolvedModel: requestedModel,
             completionId,
             created,
-            promptPreview: prompt,
+            promptPreview: acpPrompt,
             responseText,
             finishReason: "stop",
             pTok: usage.prompt_tokens,
@@ -1200,7 +1213,7 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
           "Cache-Control": "no-cache",
           Connection: "keep-alive",
           "x-agy-runtime": "in-process-opencode-plugin-acp",
-          "x-agy-conversation-resumed": "false",
+          "x-agy-conversation-resumed": String(Boolean(existingAcpSession)),
         },
       });
     }

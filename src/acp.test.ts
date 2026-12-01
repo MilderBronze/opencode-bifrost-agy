@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   AcpClient,
+  AcpSessionManager,
   createAcpSseStream,
   type AcpPermissionRequestParams,
   type AcpProcess,
@@ -255,5 +256,96 @@ describe("createAcpSseStream", () => {
     const errPayload = JSON.parse(frames[1].replace(/^data: /, ""));
     assert.match(errPayload.error.message, /Auth failed/);
     assert.equal(fake.wasKilled(), true);
+  });
+});
+
+describe("AcpSessionManager", () => {
+  it("reuses one live process across turns, switches model on change, and deletes prior hash", async () => {
+    let spawnCount = 0;
+    const fake = fakeSpawn();
+    const origWrite = fake.spawn().stdin.write;
+    fake.spawn().stdin.write = (line: string) => {
+      origWrite(line);
+      const msg = JSON.parse(line) as { id?: number; method?: string; params?: { prompt?: Array<{ text: string }> } };
+      if (msg.method === "initialize") {
+        queueMicrotask(() => fake.pushStdout(`{"jsonrpc":"2.0","id":${msg.id},"result":{"protocolVersion":1}}\n`));
+      } else if (msg.method === "session/new") {
+        queueMicrotask(() => fake.pushStdout(`{"jsonrpc":"2.0","id":${msg.id},"result":{"sessionId":"s-live"}}\n`));
+      } else if (msg.method === "session/set_config_option") {
+        queueMicrotask(() => fake.pushStdout(`{"jsonrpc":"2.0","id":${msg.id},"result":{}}\n`));
+      } else if (msg.method === "session/prompt") {
+        const txt = msg.params?.prompt?.[0]?.text ?? "";
+        queueMicrotask(() => {
+          fake.pushStdout(JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { sessionId: "s-live", update: { sessionUpdate: "agent_message_chunk", content: { text: `echo:${txt}` } } },
+          }) + "\n");
+          fake.pushStdout(`{"jsonrpc":"2.0","id":${msg.id},"result":{"stopReason":"end_turn"}}\n`);
+        });
+      }
+    };
+
+    const countingSpawn = () => {
+      spawnCount++;
+      return fake.spawn();
+    };
+
+    const mgr = new AcpSessionManager();
+
+    // Turn 1 (new session)
+    const s1 = createAcpSseStream({
+      cwd: "/tmp/proj",
+      model: "gemini-3.8-flash-low",
+      permissionMode: "accept-edits",
+      prompt: "remember MANGO-42",
+      completionId: "c-1",
+      created: 1,
+      spawn: countingSpawn,
+      keepAlive: true,
+      onFinish: ({ session }) => mgr.save(session, "hash-turn1"),
+    });
+    const frames1 = await readSseChunks(s1);
+    assert.ok(frames1.some((f) => f.includes("echo:remember MANGO-42")));
+    assert.equal(spawnCount, 1);
+    assert.equal(fake.wasKilled(), false);
+    assert.ok(mgr.lookup("hash-turn1"));
+
+    // Turn 2 (reuse live session + switch model)
+    const existing = mgr.lookup("hash-turn1");
+    const s2 = createAcpSseStream({
+      cwd: "/tmp/proj",
+      model: "gemini-4-hydrogen-medium",
+      permissionMode: "accept-edits",
+      prompt: "what was the code?",
+      completionId: "c-2",
+      created: 2,
+      spawn: countingSpawn,
+      session: existing,
+      keepAlive: true,
+      onFinish: ({ session }) => mgr.save(session, "hash-turn2"),
+    });
+    const frames2 = await readSseChunks(s2);
+    assert.ok(frames2.some((f) => f.includes("echo:what was the code?")));
+    assert.equal(spawnCount, 1);
+    assert.equal(mgr.lookup("hash-turn1"), undefined);
+    assert.ok(mgr.lookup("hash-turn2"));
+
+    const sent = fake.sent();
+    assert.equal(sent.filter((m) => m.method === "initialize").length, 1);
+    assert.equal(sent.filter((m) => m.method === "session/new").length, 1);
+    const modelSets = sent.filter(
+      (m) => m.method === "session/set_config_option" && (m.params as { configId?: string })?.configId === "model",
+    );
+    assert.deepEqual(
+      modelSets.map((m) => (m.params as { value: string }).value),
+      ["gemini-3.8-flash-low", "gemini-4-hydrogen-medium"],
+    );
+
+    // Unexpected exit evicts from manager
+    fake.finish(1);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(mgr.lookup("hash-turn2"), undefined);
+    await mgr.closeAll();
   });
 });

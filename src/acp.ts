@@ -73,9 +73,11 @@ export class AcpClient {
   private nextId = 1;
   private pending = new Map<number, { method: string; resolve: (v: unknown) => void; reject: (err: Error) => void }>();
   private closed = false;
+  private updateHandler?: (params: AcpUpdateParams) => void;
 
   constructor(options: AcpClientOptions) {
     this.opts = options;
+    this.updateHandler = options.onUpdate;
     const bun = (globalThis as { Bun?: { spawn: NonNullable<AcpClientOptions["spawn"]> } }).Bun;
     const spawnFn = options.spawn ?? bun?.spawn.bind(bun);
     if (!spawnFn) throw new Error("Bun runtime (or custom spawn) is required to start `agy acp`");
@@ -143,6 +145,14 @@ export class AcpClient {
     );
   }
 
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
+  setUpdateHandler(fn?: (params: AcpUpdateParams) => void): void {
+    this.updateHandler = fn;
+  }
+
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -180,7 +190,7 @@ export class AcpClient {
     if (typeof msg.method === "string" && msg.id !== undefined) {
       void this.handleServerRequest(msg.id, msg.method, msg.params);
     } else if (typeof msg.method === "string") {
-      if (msg.method === "session/update" && msg.params) this.opts.onUpdate?.(msg.params as AcpUpdateParams);
+      if (msg.method === "session/update" && msg.params) this.updateHandler?.(msg.params as AcpUpdateParams);
     } else if (typeof msg.id === "number") {
       const entry = this.pending.get(msg.id);
       if (!entry) return;
@@ -208,6 +218,50 @@ export class AcpClient {
   }
 }
 
+export interface AcpSession {
+  client: AcpClient;
+  sessionId: string;
+  model: string;
+  permissionMode: string;
+  key: string;
+}
+
+export class AcpSessionManager {
+  private sessions = new Map<string, AcpSession>();
+  private watched = new WeakSet<AcpClient>();
+
+  lookup(prevKey: string): AcpSession | undefined {
+    const s = this.sessions.get(prevKey);
+    if (!s) return undefined;
+    if (s.client.isClosed) {
+      this.sessions.delete(prevKey);
+      return undefined;
+    }
+    return s;
+  }
+
+  save(session: AcpSession, nextKey: string): void {
+    if (!nextKey || session.client.isClosed) return;
+    if (session.key && this.sessions.get(session.key) === session) {
+      this.sessions.delete(session.key);
+    }
+    session.key = nextKey;
+    this.sessions.set(nextKey, session);
+    if (!this.watched.has(session.client)) {
+      this.watched.add(session.client);
+      void session.client.exited.then(() => {
+        if (this.sessions.get(session.key) === session) this.sessions.delete(session.key);
+      });
+    }
+  }
+
+  async closeAll(): Promise<void> {
+    const all = [...this.sessions.values()];
+    this.sessions.clear();
+    await Promise.all(all.map((s) => s.client.close()));
+  }
+}
+
 export interface AcpSseOptions {
   cwd: string;
   agyBin?: string;
@@ -218,7 +272,10 @@ export interface AcpSseOptions {
   prompt: string;
   completionId: string;
   created: number;
+  session?: AcpSession;
+  keepAlive?: boolean;
   onFinish?: (info: {
+    session: AcpSession;
     sessionId: string;
     responseText: string;
     stopReason: string;
@@ -261,40 +318,55 @@ export function createAcpSseStream(opts: AcpSseOptions): ReadableStream<Uint8Arr
       const collected: string[] = [];
       chunk({ role: "assistant", content: "" });
 
-      const client = new AcpClient({
-        cwd: opts.cwd,
-        agyBin: opts.agyBin,
-        env: opts.env,
-        spawn: opts.spawn,
-        onUpdate({ update }) {
-          const text = (update.content as { text?: string } | undefined)?.text;
-          if (!text) return;
-          if (update.sessionUpdate === "agent_thought_chunk") {
-            chunk({ reasoning_content: text });
-          } else if (update.sessionUpdate === "agent_message_chunk") {
-            collected.push(text);
-            chunk({ content: text });
-          }
-        },
-        onPermissionRequest(req) {
-          const deny = req.options.find((o) => o.kind?.startsWith("reject")) ?? req.options[0];
-          if (!deny) throw new Error("Permission request contained no options");
-          return deny.optionId;
-        },
-      });
-
-      try {
-        await client.initialize();
-        const { sessionId } = await client.newSession(opts.cwd);
-        if (opts.permissionMode === "accept-edits") {
-          await client.setConfigOption(sessionId, "mode", "accept-edits");
+      const onUpdate = ({ update }: AcpUpdateParams) => {
+        const text = (update.content as { text?: string } | undefined)?.text;
+        if (!text) return;
+        if (update.sessionUpdate === "agent_thought_chunk") {
+          chunk({ reasoning_content: text });
+        } else if (update.sessionUpdate === "agent_message_chunk") {
+          collected.push(text);
+          chunk({ content: text });
         }
-        await client.setConfigOption(sessionId, "model", opts.model);
-        const result = await client.prompt(sessionId, opts.prompt);
+      };
+
+      const client =
+        opts.session?.client ??
+        new AcpClient({
+          cwd: opts.cwd,
+          agyBin: opts.agyBin,
+          env: opts.env,
+          spawn: opts.spawn,
+          onPermissionRequest(req) {
+            const deny = req.options.find((o) => o.kind?.startsWith("reject")) ?? req.options[0];
+            if (!deny) throw new Error("Permission request contained no options");
+            return deny.optionId;
+          },
+        });
+      client.setUpdateHandler(onUpdate);
+
+      let succeeded = false;
+      try {
+        let session = opts.session;
+        if (!session) {
+          await client.initialize();
+          const { sessionId } = await client.newSession(opts.cwd);
+          session = { client, sessionId, model: "", permissionMode: "", key: "" };
+        }
+        if (opts.permissionMode === "accept-edits" && session.permissionMode !== "accept-edits") {
+          await client.setConfigOption(session.sessionId, "mode", "accept-edits");
+          session.permissionMode = "accept-edits";
+        }
+        if (session.model !== opts.model) {
+          await client.setConfigOption(session.sessionId, "model", opts.model);
+          session.model = opts.model;
+        }
+        const result = await client.prompt(session.sessionId, opts.prompt);
         const rawUsage = result.usage ?? {};
         const usage = mapAcpUsage(rawUsage);
+        succeeded = true;
         await opts.onFinish?.({
-          sessionId,
+          session,
+          sessionId: session.sessionId,
           responseText: collected.join("").trim(),
           stopReason: result.stopReason || "end_turn",
           usage,
@@ -302,6 +374,7 @@ export function createAcpSseStream(opts: AcpSseOptions): ReadableStream<Uint8Arr
         });
         chunk({}, "stop", { usage });
       } catch (err) {
+        succeeded = false;
         send({
           error: {
             message: err instanceof Error ? err.message : String(err),
@@ -309,7 +382,8 @@ export function createAcpSseStream(opts: AcpSseOptions): ReadableStream<Uint8Arr
           },
         });
       } finally {
-        await client.close();
+        client.setUpdateHandler(undefined);
+        if (!opts.keepAlive || !succeeded) await client.close();
         controller.enqueue(encoder.encode("data: [DONE]\n\n"));
         controller.close();
       }

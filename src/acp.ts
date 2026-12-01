@@ -207,3 +207,112 @@ export class AcpClient {
     try { this.send({ jsonrpc: "2.0", id, ...body }); } catch {}
   }
 }
+
+export interface AcpSseOptions {
+  cwd: string;
+  agyBin?: string;
+  env?: Record<string, string>;
+  spawn?: AcpClientOptions["spawn"];
+  model: string;
+  permissionMode?: string;
+  prompt: string;
+  completionId: string;
+  created: number;
+  onFinish?: (info: {
+    sessionId: string;
+    responseText: string;
+    stopReason: string;
+    usage: ReturnType<typeof mapAcpUsage>;
+    rawUsage: Record<string, unknown>;
+  }) => Promise<void> | void;
+}
+
+export function mapAcpUsage(raw: Record<string, unknown> = {}) {
+  const input = Number(raw.inputTokens || 0);
+  const cached = Number(raw.cachedReadTokens || 0);
+  const output = Number(raw.outputTokens || 0);
+  const thought = Number(raw.thoughtTokens || 0);
+  const prompt_tokens = input + cached;
+  const completion_tokens = output + thought;
+  return {
+    prompt_tokens,
+    completion_tokens,
+    total_tokens: Number(raw.totalTokens || prompt_tokens + completion_tokens),
+    prompt_tokens_details: { cached_tokens: cached },
+    completion_tokens_details: { reasoning_tokens: thought },
+  };
+}
+
+export function createAcpSseStream(opts: AcpSseOptions): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  return new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const send = (obj: unknown) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
+      const chunk = (delta: Record<string, unknown>, finish_reason: string | null = null, extra: Record<string, unknown> = {}) =>
+        send({
+          id: opts.completionId,
+          object: "chat.completion.chunk",
+          created: opts.created,
+          model: opts.model,
+          choices: [{ index: 0, delta, finish_reason }],
+          ...extra,
+        });
+
+      const collected: string[] = [];
+      chunk({ role: "assistant", content: "" });
+
+      const client = new AcpClient({
+        cwd: opts.cwd,
+        agyBin: opts.agyBin,
+        env: opts.env,
+        spawn: opts.spawn,
+        onUpdate({ update }) {
+          const text = (update.content as { text?: string } | undefined)?.text;
+          if (!text) return;
+          if (update.sessionUpdate === "agent_thought_chunk") {
+            chunk({ reasoning_content: text });
+          } else if (update.sessionUpdate === "agent_message_chunk") {
+            collected.push(text);
+            chunk({ content: text });
+          }
+        },
+        onPermissionRequest(req) {
+          const deny = req.options.find((o) => o.kind?.startsWith("reject")) ?? req.options[0];
+          if (!deny) throw new Error("Permission request contained no options");
+          return deny.optionId;
+        },
+      });
+
+      try {
+        await client.initialize();
+        const { sessionId } = await client.newSession(opts.cwd);
+        if (opts.permissionMode === "accept-edits") {
+          await client.setConfigOption(sessionId, "mode", "accept-edits");
+        }
+        await client.setConfigOption(sessionId, "model", opts.model);
+        const result = await client.prompt(sessionId, opts.prompt);
+        const rawUsage = result.usage ?? {};
+        const usage = mapAcpUsage(rawUsage);
+        await opts.onFinish?.({
+          sessionId,
+          responseText: collected.join("").trim(),
+          stopReason: result.stopReason || "end_turn",
+          usage,
+          rawUsage,
+        });
+        chunk({}, "stop", { usage });
+      } catch (err) {
+        send({
+          error: {
+            message: err instanceof Error ? err.message : String(err),
+            type: "AgyAcpStreamError",
+          },
+        });
+      } finally {
+        await client.close();
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      }
+    },
+  });
+}

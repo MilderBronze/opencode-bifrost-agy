@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Agent, Integration, Model, Plugin, Provider } from "@opencode/plugin";
+import { createAcpSseStream } from "./acp.ts";
 
 const makeProviderID = (id: string) => id as Provider.ID;
 const makeModelID = (id: string) => id as Model.ID;
@@ -1148,251 +1149,48 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
         });
       }
 
-      const encoder = new TextEncoder();
-      const sseStream = new ReadableStream<Uint8Array>({
-        async start(controller) {
-          const sendChunk = (obj: any) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
-          sendChunk({
-            id: completionId,
-            object: "chat.completion.chunk",
-            created,
-            model: requestedModel,
-            choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }],
-          });
-
-          const proc = Bun.spawn(cmd, { cwd: workspaceDir, stdout: "pipe", stderr: "pipe", env: buildAgyEnv() });
-          const reader = proc.stdout.getReader();
-          const decoder = new TextDecoder();
-          let buf = "";
-          let convoId = resumedConvoId || "";
-          let effModel = requestedModel;
-          let finalStatus = "UNKNOWN";
-          let usageRaw: any = {};
-          let lastToolInfo: any = null;
-          let deniedActions: any[] = [];
-          let emittedText = false;
-          const collected: string[] = [];
-
-          const processLine = (rawLn: string) => {
-            const ln = rawLn.trim();
-            if (!ln.startsWith("{")) return;
-            try {
-              const evt = JSON.parse(ln);
-              if (evt.event === "init") {
-                convoId = String(evt.conversation_id || convoId);
-                effModel = String(evt.init?.model || effModel);
-              } else if (evt.event === "step_update") {
-                const su = evt.step_update || {};
-                if (su.step_type === "tool" && su.tool_info) {
-                  lastToolInfo = su.tool_info;
-                } else if (su.step_type === "agent_response" && typeof su.text_delta === "string" && su.text_delta !== "") {
-                  emittedText = true;
-                  collected.push(su.text_delta);
-                  sendChunk({
-                    id: completionId,
-                    object: "chat.completion.chunk",
-                    created,
-                    model: effModel,
-                    choices: [{ index: 0, delta: { content: su.text_delta }, finish_reason: null }],
-                  });
-                }
-                if (su.usage) usageRaw = su.usage;
-              } else if (evt.event === "result") {
-                const res = evt.result || {};
-                convoId = String(res.conversation_id || convoId);
-                finalStatus = String(res.status || "UNKNOWN");
-                deniedActions = Array.isArray(res.denied_actions) ? res.denied_actions : [];
-                if (res.usage) usageRaw = res.usage;
-                if (finalStatus === "SUCCESS" && !emittedText && res.response) {
-                  const txt = String(res.response);
-                  emittedText = true;
-                  collected.push(txt);
-                  sendChunk({
-                    id: completionId,
-                    object: "chat.completion.chunk",
-                    created,
-                    model: effModel,
-                    choices: [{ index: 0, delta: { content: txt }, finish_reason: null }],
-                  });
-                }
-              }
-            } catch {
-              // ignore non-JSON line
-            }
-          };
-
-          while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            buf += decoder.decode(value, { stream: true });
-            let idx: number;
-            while ((idx = buf.indexOf("\n")) !== -1) {
-              const line = buf.slice(0, idx);
-              buf = buf.slice(idx + 1);
-              processLine(line);
-            }
-          }
-          if (buf.trim()) processLine(buf);
-
-          const [stderrTxt, exitCode] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
-          if (exitCode !== 0 || finalStatus !== "SUCCESS") {
-            sendChunk({ error: { message: stderrTxt.trim() || `agy status=${finalStatus}`, type: "AgyCliStreamError" } });
-            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-            controller.close();
-            return;
-          }
-
-          const pTok = Number(usageRaw.input_tokens || 0);
-          const rawOutTok = Number(usageRaw.output_tokens || 0);
-          const thinkingTok = Number(usageRaw.thinking_tokens || 0);
-          const cTok = rawOutTok + thinkingTok;
-          const cachedTok = Number(usageRaw.cache_read_tokens || 0);
-          const tTok = Number(usageRaw.total_tokens || pTok + cTok);
-          const nextTurn = resumedEntry ? resumedEntry.turnCount + 1 : 1;
-
-          const delegatedTc = await mapDeniedToolToOpencode(
-            lastToolInfo,
-            deniedActions,
-            clientTools,
-            workspaceDir,
-            convoId,
-            requestedModel
-          );
-
-          if (delegatedTc) {
-            storeSession(workspaceDir, [...canonicalTurns, ["assistant_tc", delegatedTc.function.name]], convoId, nextTurn);
-            const partialTxt = collected.join("").trim();
-            if (partialTxt) {
-              storeSession(
-                workspaceDir,
-                [...canonicalTurns, ["assistant", partialTxt], ["assistant_tc", delegatedTc.function.name]],
-                convoId,
-                nextTurn
-              );
-            }
-            const durationMs = Date.now() - startedMs;
-            auditRing.push({
-              timestamp: new Date().toISOString(),
-              runtime: "in-process-opencode-plugin",
-              requested_model: requestedModel,
-              conversation_id: convoId,
-              resumed: Boolean(resumedConvoId),
-              workspace_dir: workspaceDir,
-              workspace_source: workspaceSource,
-              delegated_tool_call: delegatedTc.function.name,
-              status: "DELEGATED_TOOL_CALL",
-              duration_seconds: Number((durationMs / 1000).toFixed(3)),
-              usage: usageRaw,
-            });
-            if (auditRing.length > 50) auditRing.shift();
-            await recordCentralBifrostTelemetry({
-              callerVk: activeCallerVk,
-              reportSlug: telemetryReportSlug,
-              resolvedModel: effModel || requestedModel,
-              completionId,
-              created,
-              promptPreview: prompt,
-              responseText: partialTxt || `[delegated tool_call: ${delegatedTc.function.name}]`,
-              finishReason: "tool_calls",
-              pTok,
-              cTok,
-              thinkingTok,
-              cachedTok,
-              tTok,
-              durationMs,
-              conversationId: convoId,
-              userAgent: incomingUserAgent,
-            });
-            sendChunk({
-              id: completionId,
-              object: "chat.completion.chunk",
-              created,
-              model: effModel,
-              choices: [{ index: 0, delta: { tool_calls: [{ index: 0, ...delegatedTc }] }, finish_reason: null }],
-            });
-            sendChunk({
-              id: completionId,
-              object: "chat.completion.chunk",
-              created,
-              model: effModel,
-              choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
-              usage: {
-                prompt_tokens: pTok,
-                completion_tokens: cTok,
-                total_tokens: tTok,
-                prompt_tokens_details: { cached_tokens: cachedTok },
-                completion_tokens_details: { reasoning_tokens: thinkingTok },
-              },
-            });
-            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-            controller.close();
-            return;
-          }
-
-          if (deniedActions.length > 0 && !emittedText) {
-            const fb = `[Antigravity Permission Required] Action blocked in headless mode: ${JSON.stringify(deniedActions)}`;
-            collected.push(fb);
-            sendChunk({
-              id: completionId,
-              object: "chat.completion.chunk",
-              created,
-              model: effModel,
-              choices: [{ index: 0, delta: { content: fb }, finish_reason: null }],
-            });
-          }
-
-          const fullTxt = collected.join("").trim();
-          if (fullTxt) {
-            storeSession(workspaceDir, [...canonicalTurns, ["assistant", fullTxt]], convoId, nextTurn);
-          }
+      const sseStream = createAcpSseStream({
+        cwd: workspaceDir,
+        agyBin,
+        env: buildAgyEnv(),
+        model: requestedModel,
+        permissionMode: reqPermMode,
+        prompt,
+        completionId,
+        created,
+        async onFinish({ sessionId, responseText, stopReason, usage, rawUsage }) {
           const durationMs = Date.now() - startedMs;
           auditRing.push({
             timestamp: new Date().toISOString(),
-            runtime: "in-process-opencode-plugin",
+            runtime: "in-process-opencode-plugin-acp",
             requested_model: requestedModel,
-            conversation_id: convoId,
-            resumed: Boolean(resumedConvoId),
+            conversation_id: sessionId,
+            resumed: false,
             workspace_dir: workspaceDir,
             workspace_source: workspaceSource,
-            status: finalStatus,
+            status: stopReason,
             duration_seconds: Number((durationMs / 1000).toFixed(3)),
-            usage: usageRaw,
+            usage: rawUsage,
           });
           if (auditRing.length > 50) auditRing.shift();
           await recordCentralBifrostTelemetry({
             callerVk: activeCallerVk,
             reportSlug: telemetryReportSlug,
-            resolvedModel: effModel || requestedModel,
+            resolvedModel: requestedModel,
             completionId,
             created,
             promptPreview: prompt,
-            responseText: fullTxt,
+            responseText,
             finishReason: "stop",
-            pTok,
-            cTok,
-            thinkingTok,
-            cachedTok,
-            tTok,
+            pTok: usage.prompt_tokens,
+            cTok: usage.completion_tokens,
+            thinkingTok: usage.completion_tokens_details.reasoning_tokens,
+            cachedTok: usage.prompt_tokens_details.cached_tokens,
+            tTok: usage.total_tokens,
             durationMs,
-            conversationId: convoId,
+            conversationId: sessionId,
             userAgent: incomingUserAgent,
           });
-          sendChunk({
-            id: completionId,
-            object: "chat.completion.chunk",
-            created,
-            model: effModel,
-            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-            usage: {
-              prompt_tokens: pTok,
-              completion_tokens: cTok,
-              total_tokens: tTok,
-              prompt_tokens_details: { cached_tokens: cachedTok },
-              completion_tokens_details: { reasoning_tokens: thinkingTok },
-            },
-          });
-          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-          controller.close();
         },
       });
 
@@ -1401,8 +1199,8 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
           "Content-Type": "text/event-stream",
           "Cache-Control": "no-cache",
           Connection: "keep-alive",
-          "x-agy-runtime": "in-process-opencode-plugin",
-          "x-agy-conversation-resumed": String(Boolean(resumedConvoId)),
+          "x-agy-runtime": "in-process-opencode-plugin-acp",
+          "x-agy-conversation-resumed": "false",
         },
       });
     }

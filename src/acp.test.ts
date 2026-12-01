@@ -1,6 +1,12 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { AcpClient, type AcpPermissionRequestParams, type AcpProcess, type AcpUpdateParams } from "./acp.ts";
+import {
+  AcpClient,
+  createAcpSseStream,
+  type AcpPermissionRequestParams,
+  type AcpProcess,
+  type AcpUpdateParams,
+} from "./acp.ts";
 
 function fakeSpawn() {
   let outCtrl!: ReadableStreamDefaultController<Uint8Array>;
@@ -149,6 +155,105 @@ describe("AcpClient", () => {
     assert.deepEqual(sent[3], { jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s-42" } });
 
     await client.close();
+    assert.equal(fake.wasKilled(), true);
+  });
+});
+
+async function readSseChunks(stream: ReadableStream<Uint8Array>): Promise<string[]> {
+  const text = await new Response(stream).text();
+  return text.split("\n\n").filter(Boolean);
+}
+
+describe("createAcpSseStream", () => {
+  it("streams reasoning_content, content, mapped usage, and [DONE]", async () => {
+    const fake = fakeSpawn();
+    const origWrite = fake.spawn().stdin.write;
+    fake.spawn().stdin.write = (line: string) => {
+      origWrite(line);
+      const msg = JSON.parse(line) as { id?: number; method?: string };
+      if (msg.method === "initialize") {
+        queueMicrotask(() => fake.pushStdout(`{"jsonrpc":"2.0","id":${msg.id},"result":{"protocolVersion":1}}\n`));
+      } else if (msg.method === "session/new") {
+        queueMicrotask(() => fake.pushStdout(`{"jsonrpc":"2.0","id":${msg.id},"result":{"sessionId":"s-1"}}\n`));
+      } else if (msg.method === "session/set_config_option") {
+        queueMicrotask(() => fake.pushStdout(`{"jsonrpc":"2.0","id":${msg.id},"result":{}}\n`));
+      } else if (msg.method === "session/prompt") {
+        queueMicrotask(() => {
+          fake.pushStdout(JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { sessionId: "s-1", update: { sessionUpdate: "agent_thought_chunk", content: { text: "plan" } } },
+          }) + "\n");
+          fake.pushStdout(JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { sessionId: "s-1", update: { sessionUpdate: "agent_message_chunk", content: { text: "Hi!" } } },
+          }) + "\n");
+          fake.pushStdout(JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              stopReason: "end_turn",
+              usage: { inputTokens: 100, cachedReadTokens: 400, outputTokens: 10, thoughtTokens: 5, totalTokens: 515 },
+            },
+          }) + "\n");
+        });
+      }
+    };
+
+    const stream = createAcpSseStream({
+      cwd: "/tmp/proj",
+      model: "gemini-3.8-flash-low",
+      permissionMode: "accept-edits",
+      prompt: "say hi",
+      completionId: "chatcmpl-1",
+      created: 123,
+      spawn: fake.spawn,
+    });
+
+    const frames = await readSseChunks(stream);
+    assert.equal(frames.at(-1), "data: [DONE]");
+    const payloads = frames.slice(0, -1).map((f) => JSON.parse(f.replace(/^data: /, "")));
+
+    assert.equal(payloads[0].choices[0].delta.role, "assistant");
+    assert.equal(payloads[1].choices[0].delta.reasoning_content, "plan");
+    assert.equal(payloads[2].choices[0].delta.content, "Hi!");
+    assert.equal(payloads[3].choices[0].finish_reason, "stop");
+    assert.deepEqual(payloads[3].usage, {
+      prompt_tokens: 500,
+      completion_tokens: 15,
+      total_tokens: 515,
+      prompt_tokens_details: { cached_tokens: 400 },
+      completion_tokens_details: { reasoning_tokens: 5 },
+    });
+    assert.equal(fake.wasKilled(), true);
+  });
+
+  it("emits an SSE error frame and [DONE] when ACP fails", async () => {
+    const fake = fakeSpawn();
+    const origWrite = fake.spawn().stdin.write;
+    fake.spawn().stdin.write = (line: string) => {
+      origWrite(line);
+      const msg = JSON.parse(line) as { id?: number; method?: string };
+      if (msg.method === "initialize") {
+        queueMicrotask(() => fake.pushStdout(`{"jsonrpc":"2.0","id":${msg.id},"error":{"code":-32000,"message":"Auth failed"}}\n`));
+      }
+    };
+
+    const stream = createAcpSseStream({
+      cwd: "/tmp/proj",
+      model: "gemini-3.8-flash-low",
+      permissionMode: "accept-edits",
+      prompt: "say hi",
+      completionId: "chatcmpl-2",
+      created: 123,
+      spawn: fake.spawn,
+    });
+
+    const frames = await readSseChunks(stream);
+    assert.equal(frames.at(-1), "data: [DONE]");
+    const errPayload = JSON.parse(frames[1].replace(/^data: /, ""));
+    assert.match(errPayload.error.message, /Auth failed/);
     assert.equal(fake.wasKilled(), true);
   });
 });

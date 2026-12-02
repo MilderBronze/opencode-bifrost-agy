@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -69,6 +70,11 @@ async function readLines(stream: ReadableStream<Uint8Array>, onLine: (line: stri
   }
 }
 
+// Watchman: a tiny background shell loop that kills agy within ~2s if OpenCode (our parent) dies, even on kill -9.
+// It exits by itself once agy exits. `exec` replaces the shell with agy, so the spawned PID and stdio belong to agy.
+const WATCHMAN =
+  'parent=$PPID; (while kill -0 "$parent" && kill -0 $$; do sleep 2; done; kill -9 $$) </dev/null >/dev/null 2>&1 & exec "$0" "$@"';
+
 export class AcpClient {
   readonly exited: Promise<number | null>;
 
@@ -78,15 +84,18 @@ export class AcpClient {
   private pending = new Map<number, { method: string; resolve: (v: unknown) => void; reject: (err: Error) => void }>();
   private closed = false;
   private updateHandler?: (params: AcpUpdateParams) => void;
+  private permissionHandler?: AcpClientOptions["onPermissionRequest"];
 
   constructor(options: AcpClientOptions) {
     this.opts = options;
     this.updateHandler = options.onUpdate;
+    this.permissionHandler = options.onPermissionRequest;
     const bun = (globalThis as { Bun?: { spawn: NonNullable<AcpClientOptions["spawn"]> } }).Bun;
     const spawnFn = options.spawn ?? bun?.spawn.bind(bun);
     if (!spawnFn) throw new Error("Bun runtime (or custom spawn) is required to start `agy acp`");
 
-    this.proc = spawnFn([options.agyBin ?? "agy", "acp"], {
+    const agyCmd = [options.agyBin ?? "agy", "acp"];
+    this.proc = spawnFn(process.platform === "win32" ? agyCmd : ["/bin/sh", "-c", WATCHMAN, ...agyCmd], {
       cwd: options.cwd,
       env: options.env,
       stdin: "pipe",
@@ -165,6 +174,10 @@ export class AcpClient {
     this.updateHandler = fn;
   }
 
+  setPermissionHandler(fn?: AcpClientOptions["onPermissionRequest"]): void {
+    this.permissionHandler = fn;
+  }
+
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -213,11 +226,12 @@ export class AcpClient {
   }
 
   private async handleServerRequest(id: number | string, method: string, params: unknown): Promise<void> {
-    if (method !== "session/request_permission" || !this.opts.onPermissionRequest) {
+    const handler = this.permissionHandler;
+    if (method !== "session/request_permission" || !handler) {
       return this.reply(id, { error: { code: -32601, message: `Unsupported method: ${method}` } });
     }
     try {
-      const optionId = await this.opts.onPermissionRequest(params as AcpPermissionRequestParams);
+      const optionId = await handler(params as AcpPermissionRequestParams);
       this.reply(id, { result: { outcome: { outcome: "selected", optionId } } });
     } catch (err) {
       this.reply(id, { error: { code: -32603, message: err instanceof Error ? err.message : String(err) } });
@@ -230,6 +244,18 @@ export class AcpClient {
   }
 }
 
+export const AGY_APPROVE_TOOL = "agy_approve";
+export const AGY_APPROVED = "APPROVED";
+
+type PromptResult = Awaited<ReturnType<AcpClient["prompt"]>>;
+
+// One running `session/prompt` that can outlive a single HTTP request while agy waits for the user's Allow/Reject.
+interface AcpTurn {
+  prompt: Promise<PromptResult>;
+  pending?: { req: AcpPermissionRequestParams; answer: (allow: boolean) => void };
+  wake?: () => void; // set by the HTTP stream currently attached to this turn
+}
+
 export interface AcpSession {
   client?: AcpClient;
   sessionId: string;
@@ -238,6 +264,7 @@ export interface AcpSession {
   key: string;
   updatedAtMs: number;
   busy: boolean;
+  turn?: AcpTurn;
 }
 
 export class AcpSessionManager {
@@ -381,7 +408,9 @@ export interface AcpSseOptions {
   session?: AcpSession;
   keepAlive?: boolean;
   signal?: AbortSignal;
-  onPermissionRequest?: AcpClientOptions["onPermissionRequest"];
+  permissionAnswer?: "allow" | "deny"; // set on HTTP #2: the user's click in OpenCode's dialog
+  permissionTimeoutMs?: number; // default 5 minutes
+  onPark?: (info: { session: AcpSession }) => Promise<void> | void;
   onFinish?: (info: {
     session: AcpSession;
     responseText: string;
@@ -391,15 +420,12 @@ export interface AcpSseOptions {
   }) => Promise<void> | void;
 }
 
+// "allow": answer agy right away. "ask": park agy and show OpenCode's Allow/Reject dialog.
 export function decidePermission(
   req: AcpPermissionRequestParams,
   workspaceDir: string,
   userHome: string = homedir(),
-): string {
-  const allow = req.options.find((o) => o.kind?.startsWith("allow"));
-  const deny = req.options.find((o) => o.kind?.startsWith("reject")) ?? req.options[0];
-  if (!deny) throw new Error("Permission request contained no options");
-
+): "allow" | "ask" {
   const root = resolve(workspaceDir).replace(/\/+$/, "") || "/";
   const skillsRoots = [join(userHome, ".gemini", "skills"), join(userHome, ".gemini", "config", "skills")].map((p) =>
     resolve(p).replace(/\/+$/, ""),
@@ -415,14 +441,21 @@ export function decidePermission(
     if (typeof raw?.[key] === "string" && (raw[key] as string).trim()) paths.push(raw[key] as string);
   }
 
-  const outside = paths.some((p) => {
+  if (req.toolCall.kind === "execute" || paths.length === 0) return "ask";
+  const allSafe = paths.every((p) => {
     const abs = resolve(root, p);
-    if (inDir(abs, root)) return false;
-    return !(req.toolCall.kind === "read" && skillsRoots.some((dir) => inDir(abs, dir)));
+    return inDir(abs, root) || (req.toolCall.kind === "read" && skillsRoots.some((dir) => inDir(abs, dir)));
   });
-  if (outside) return deny.optionId;
-  if (req.toolCall.kind === "execute" || paths.length > 0) return allow?.optionId ?? deny.optionId;
-  return deny.optionId;
+  return allSafe ? "allow" : "ask";
+}
+
+function pickOption(req: AcpPermissionRequestParams, allow: boolean): string {
+  const opt =
+    req.options.find((o) => o.kind?.startsWith(allow ? "allow" : "reject")) ??
+    req.options.find((o) => o.kind?.startsWith("reject")) ??
+    req.options[0];
+  if (!opt) throw new Error("Permission request contained no options");
+  return opt.optionId;
 }
 
 export function mapAcpUsage(raw: Record<string, unknown> = {}) {
@@ -459,13 +492,7 @@ async function ensureSession(
   }
 
   opts.manager?.enforceLiveCap(existing);
-  const client = new AcpClient({
-    cwd: opts.cwd,
-    agyBin: opts.agyBin,
-    env: opts.env,
-    spawn: opts.spawn,
-    onPermissionRequest: opts.onPermissionRequest ?? ((req) => decidePermission(req, opts.cwd)),
-  });
+  const client = new AcpClient({ cwd: opts.cwd, agyBin: opts.agyBin, env: opts.env, spawn: opts.spawn });
   onClient(client);
   client.setUpdateHandler(onUpdate);
   await client.initialize();
@@ -526,33 +553,116 @@ export function createAcpSseStream(opts: AcpSseOptions): ReadableStream<Uint8Arr
 
       let session = opts.session;
       let succeeded = false;
+      let parked = false;
+
+      // agy asked for something we must not auto-answer: keep agy waiting until the user clicks in OpenCode (HTTP #2).
+      const onPermission = (s: AcpSession, client: AcpClient, req: AcpPermissionRequestParams): string | Promise<string> => {
+        if (decidePermission(req, opts.cwd) === "allow") return pickOption(req, true);
+        const turn = s.turn;
+        if (!turn) return pickOption(req, false);
+        return new Promise<string>((answer) => {
+          const timer = setTimeout(() => {
+            // No answer in time: deny, then stop agy so it can't keep working unseen (sessionId stays saved for session/resume).
+            turn.pending = undefined;
+            if (s.turn === turn) s.turn = undefined;
+            s.busy = false;
+            answer(pickOption(req, false));
+            setTimeout(() => { try { client.cancel(s.sessionId); } catch {} void client.close(); }, 0);
+          }, opts.permissionTimeoutMs ?? 5 * 60_000);
+          timer.unref?.();
+          turn.pending = { req, answer: (allow) => { clearTimeout(timer); answer(pickOption(req, allow)); } };
+          turn.wake?.();
+        });
+      };
 
       try {
-        for (let attempt = 0; attempt < 2 && !aborted; attempt++) {
+        if (opts.permissionAnswer && !session?.turn) {
+          // Late click (after the timeout, or after a restart): agy is no longer waiting for it.
+          const text = "The permission request expired (no answer within 5 minutes), so agy stopped that step. Send a new message to continue.";
+          chunk({ content: text });
+          const usage = mapAcpUsage();
+          if (session) await opts.onFinish?.({ session, responseText: text, stopReason: "expired", usage, rawUsage: {} });
+          chunk({}, "stop", { usage });
+          succeeded = true;
+        }
+        for (let attempt = 0; attempt < 2 && !aborted && !succeeded; attempt++) {
           try {
             session = await ensureSession(opts, session, onUpdate, (c) => { activeClient = c; });
-            const client = session.client!;
-            session.busy = true;
-            activeSessionId = session.sessionId;
+            const s = session;
+            const client = s.client!;
+            s.busy = true;
+            activeSessionId = s.sessionId;
+            client.setPermissionHandler((req) => onPermission(s, client, req));
 
-            if (opts.permissionMode === "accept-edits" && session.permissionMode !== "accept-edits") {
-              await client.setConfigOption(session.sessionId, "mode", "accept-edits");
-              session.permissionMode = "accept-edits";
+            if (s.turn?.pending && !opts.permissionAnswer) {
+              // A new user message arrived instead of an answer: reject the old question and cancel that step first.
+              const old = s.turn;
+              const p = old.pending!;
+              old.pending = undefined;
+              client.setUpdateHandler(undefined); // don't leak the old step's output into this response
+              p.answer(false);
+              try { client.cancel(s.sessionId); } catch {}
+              await old.prompt.catch(() => {});
+              client.setUpdateHandler(onUpdate);
+              s.turn = undefined;
             }
-            if (session.model !== opts.model) {
-              await client.setConfigOption(session.sessionId, "model", opts.model);
-              session.model = opts.model;
+
+            if (!s.turn) {
+              if (opts.permissionMode === "accept-edits" && s.permissionMode !== "accept-edits") {
+                await client.setConfigOption(s.sessionId, "mode", "accept-edits");
+                s.permissionMode = "accept-edits";
+              }
+              if (s.model !== opts.model) {
+                await client.setConfigOption(s.sessionId, "model", opts.model);
+                s.model = opts.model;
+              }
+              const prompt = client.prompt(s.sessionId, opts.prompt);
+              prompt.catch(() => {}); // may settle after every HTTP stream has ended
+              s.turn = { prompt };
             }
-            const result = await client.prompt(session.sessionId, opts.prompt);
-            const rawUsage = result.usage ?? {};
+
+            // Wait for whichever comes first: agy finishes the turn, or agy needs the user's Allow/Reject.
+            const turn = s.turn;
+            const needsUser = new Promise<"park">((res) => { turn.wake = () => res("park"); });
+            if (turn.pending && opts.permissionAnswer) {
+              const p = turn.pending;
+              turn.pending = undefined;
+              p.answer(opts.permissionAnswer === "allow");
+            }
+            const outcome = await Promise.race([turn.prompt, needsUser]);
+            turn.wake = undefined;
+
+            if (outcome === "park") {
+              const req = turn.pending!.req;
+              const raw = req.toolCall.rawInput;
+              const action = String(req.toolCall.name ?? req.toolCall.kind ?? "tool");
+              const detail = String(raw?.CommandLine ?? raw?.Path ?? req.toolCall.locations?.[0]?.path ?? req.toolCall.title ?? "");
+              chunk({ content: `\n\nagy wants permission to ${action}: ${detail}\n` });
+              chunk({
+                tool_calls: [{
+                  index: 0,
+                  id: `call_${randomUUID().replace(/-/g, "").slice(0, 24)}`,
+                  type: "function",
+                  function: { name: AGY_APPROVE_TOOL, arguments: JSON.stringify({ action, detail }) },
+                }],
+              });
+              chunk({}, "tool_calls");
+              parked = succeeded = true;
+              await opts.onPark?.({ session: s });
+              break;
+            }
+
+            s.turn = undefined;
+            const rawUsage = outcome.usage ?? {};
             const usage = mapAcpUsage(rawUsage);
             succeeded = true;
             if (!aborted) {
-              await opts.onFinish?.({ session, responseText: collected.join("").trim(), stopReason: result.stopReason || "end_turn", usage, rawUsage });
+              await opts.onFinish?.({ session: s, responseText: collected.join("").trim(), stopReason: outcome.stopReason || "end_turn", usage, rawUsage });
               chunk({}, "stop", { usage });
             }
             break;
           } catch (err) {
+            if (session) session.turn = undefined;
             if (attempt === 1 || emittedAny || aborted || !isRetryableAcpError(err)) throw err;
             if (activeClient) await activeClient.close();
             if (session) session.client = undefined;
@@ -564,9 +674,9 @@ export function createAcpSseStream(opts: AcpSseOptions): ReadableStream<Uint8Arr
         send({ error: { message: err instanceof Error ? err.message : String(err), type: "AgyAcpStreamError" } });
       } finally {
         opts.signal?.removeEventListener("abort", triggerCancel);
-        if (session) session.busy = false;
+        if (session) session.busy = parked; // a parked agy stays "busy" so idle/cap cleanup leaves it alone
         activeClient?.setUpdateHandler(undefined);
-        if (activeClient && (!opts.keepAlive || !succeeded)) {
+        if (activeClient && !parked && (!opts.keepAlive || !succeeded)) {
           await activeClient.close();
           if (session && session.client === activeClient) session.client = undefined;
         }

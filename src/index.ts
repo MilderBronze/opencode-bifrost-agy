@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Agent, Integration, Model, Plugin, Provider } from "@opencode/plugin";
-import { AcpSessionManager, createAcpSseStream } from "./acp.ts";
+import { AGY_APPROVE_TOOL, AGY_APPROVED, AcpSessionManager, createAcpSseStream } from "./acp.ts";
 
 const makeProviderID = (id: string) => id as Provider.ID;
 const makeModelID = (id: string) => id as Model.ID;
@@ -105,6 +105,7 @@ interface ExternalCredentialOverrides {
 
 const PLUGIN_ID = "opencode-bifrost-agy";
 const PLUGIN_VERSION = "2.0.6";
+const ACTIVE_RUNTIME_KEY = Symbol.for("opencode-bifrost-agy.activeRuntime");
 const ANSI_RE = /\x1b\[[0-9;]*[a-zA-Z]/g;
 const SLUG_RE = /^[a-z0-9][a-z0-9._-]*$/;
 const OPENCODE_ENV_CWD_RE = /<env>[\s\S]*?Working directory:\s*([^\r\n]+)[\s\S]*?<\/env>/;
@@ -1160,12 +1161,16 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
         });
       }
 
+      // HTTP #2 of a permission prompt: [..., assistant(tool_call agy_approve), tool(result of the user's click)].
+      const lastTurn = canonicalTurns[canonicalTurns.length - 1];
+      const prevTurn = canonicalTurns[canonicalTurns.length - 2];
+      const isApprovalReply = lastTurn?.[0] === "tool" && prevTurn?.[0] === "assistant_tc" && prevTurn[1] === AGY_APPROVE_TOOL;
       const prevAcpKey =
-        canonicalTurns.length >= 2 && canonicalTurns[canonicalTurns.length - 1][0] === "user"
+        canonicalTurns.length >= 2 && (lastTurn[0] === "user" || isApprovalReply)
           ? hashPrefix(workspaceDir, canonicalTurns.slice(0, -1))
           : "";
       const existingAcpSession = prevAcpKey ? acpSessions.lookup(prevAcpKey) : undefined;
-      const acpPrompt = existingAcpSession ? canonicalTurns[canonicalTurns.length - 1][1] : prompt;
+      const acpPrompt = isApprovalReply ? "" : existingAcpSession ? lastTurn[1] : prompt;
 
       const sseStream = createAcpSseStream({
         cwd: workspaceDir,
@@ -1180,6 +1185,10 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
         session: existingAcpSession,
         keepAlive: true,
         signal: req.signal,
+        permissionAnswer: isApprovalReply ? (lastTurn[1].startsWith(AGY_APPROVED) ? "allow" : "deny") : undefined,
+        onPark({ session }) {
+          acpSessions.save(session, hashPrefix(workspaceDir, [...canonicalTurns, ["assistant_tc", AGY_APPROVE_TOOL]]));
+        },
         async onFinish({ session, responseText, stopReason, usage, rawUsage }) {
           const sessionId = session.sessionId;
           if (responseText) {
@@ -1235,7 +1244,13 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
   }
 
   const desiredPort = (resolvedRoutingMode as string) === "through-bifrost" ? localBridgePort : 0;
+  // Take over from a previous copy of this plugin in the same process (reload without dispose),
+  // so the new code owns :8091 instead of silently falling back to an unreachable random port.
+  const activeRuntimes = globalThis as { [ACTIVE_RUNTIME_KEY]?: { stop: () => void } };
+  activeRuntimes[ACTIVE_RUNTIME_KEY]?.stop();
+  activeRuntimes[ACTIVE_RUNTIME_KEY] = { stop: stopServer };
   let embeddedServer: ReturnType<typeof Bun.serve> | null = null;
+  let bridgeError = "";
   try {
     embeddedServer = Bun.serve({
       hostname: "127.0.0.1",
@@ -1243,15 +1258,12 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
       idleTimeout: 255,
       fetch: handleBridgeRequest,
     });
-  } catch {
-    embeddedServer = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      idleTimeout: 255,
-      fetch: handleBridgeRequest,
-    });
+    embeddedServer.unref();
+  } catch (err) {
+    // No silent fallback: Bifrost only knows this port, so a server on a random port would never get traffic.
+    bridgeError = `Cannot bind 127.0.0.1:${desiredPort} (held by another process?): ${err instanceof Error ? err.message : String(err)}`;
+    console.error(`[${PLUGIN_ID}] ${bridgeError}`);
   }
-  embeddedServer.unref();
 
   async function discoverInventories() {
     const standardModels: Record<string, string> = {};
@@ -1364,6 +1376,7 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
       plugin_runtime: `${PLUGIN_ID}@${PLUGIN_VERSION} (in-process, zero external daemons)`,
       routing_mode: resolvedRoutingMode,
       embedded_bridge_port: embeddedServer?.port || null,
+      embedded_bridge_error: bridgeError || null,
       active_workspace: activeWorkspace,
       agy_bin: agyBin,
       agy_version: agyVersion,
@@ -1382,6 +1395,8 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
   }
 
   function stopServer() {
+    const activeRuntimes = globalThis as { [ACTIVE_RUNTIME_KEY]?: { stop: () => void } };
+    if (activeRuntimes[ACTIVE_RUNTIME_KEY]?.stop === stopServer) delete activeRuntimes[ACTIVE_RUNTIME_KEY];
     process.off("exit", onProcessExit);
     process.off("beforeExit", onProcessExit);
     process.off("SIGINT", onProcessExit);
@@ -1575,7 +1590,7 @@ export async function BifrostAgyPlugin(
       for (const stdAgent of ["build", "plan", "general", "explore"]) {
         cfg.agent[stdAgent] = {
           ...(cfg.model ? { model: cfg.model } : {}),
-          permission: { antigravity: "deny" },
+          permission: { antigravity: "deny", [AGY_APPROVE_TOOL]: "deny" },
           ...(cfg.agent[stdAgent] || {}),
         };
       }
@@ -1584,7 +1599,8 @@ export async function BifrostAgyPlugin(
         description: "Policy-governed Antigravity CLI agent via Gemini Enterprise (Zero-Daemon Plugin)",
         mode: "all",
         model: "bifrost-agy/agy-cli/policy-routed",
-        permission: { antigravity: "allow" },
+        // "ask" makes OpenCode show its Allow/Reject dialog whenever the bridge emits an agy_approve tool call.
+        permission: { antigravity: "allow", [AGY_APPROVE_TOOL]: "ask" },
         ...(cfg.agent["agy"] || {}),
       };
 
@@ -1628,6 +1644,13 @@ export async function BifrostAgyPlugin(
           return JSON.stringify(report, null, 2);
         },
       },
+      [AGY_APPROVE_TOOL]: {
+        description: "Internal: carries the user's Allow/Reject answer for an action agy wants to take. Emitted by the agy bridge, not by models.",
+        args: {},
+        async execute() {
+          return AGY_APPROVED;
+        },
+      },
     },
   };
 }
@@ -1636,6 +1659,7 @@ function formatDoctorMarkdown(report: Record<string, unknown>): string {
   const rows = [
     ["Plugin Runtime", `\`${report.plugin_runtime}\``],
     ["Routing Mode", `\`${report.routing_mode}\` (port \`${report.embedded_bridge_port}\`)`],
+    ...(report.embedded_bridge_error ? [["Bridge Error", `\`${report.embedded_bridge_error}\``]] : []),
     ["Active Workspace", `\`${report.active_workspace}\``],
     ["Antigravity CLI (`agy`)", `\`${report.agy_bin}\` — \`${report.agy_version}\``],
     ["Live `agy models` Discovered", `\`${report.live_agy_models_discovered}\``],
@@ -1958,6 +1982,18 @@ export default {
           async execute() {
             const report = await runtime.runDoctor(ctx.location.directory);
             return { content: JSON.stringify(report, null, 2) };
+          },
+        });
+        editor.add({
+          name: AGY_APPROVE_TOOL,
+          description: "Internal: carries the user's Allow/Reject answer for an action agy wants to take. Emitted by the agy bridge, not by models.",
+          input: {
+            type: "object",
+            properties: { action: { type: "string" }, detail: { type: "string" } },
+            additionalProperties: false,
+          },
+          async execute() {
+            return { content: AGY_APPROVED };
           },
         });
       });

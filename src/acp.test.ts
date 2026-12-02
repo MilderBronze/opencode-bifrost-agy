@@ -4,12 +4,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  AGY_APPROVE_TOOL,
   AcpClient,
   AcpSessionManager,
   createAcpSseStream,
   decidePermission,
   type AcpPermissionRequestParams,
   type AcpProcess,
+  type AcpSession,
   type AcpUpdateParams,
 } from "./acp.ts";
 
@@ -162,6 +164,17 @@ describe("AcpClient", () => {
     await client.close();
     assert.equal(fake.wasKilled(), true);
   });
+
+  it("wraps agy acp with the watchman shell so agy dies when OpenCode dies", async () => {
+    const fake = fakeSpawn();
+    let cmd: string[] = [];
+    const client = new AcpClient({ cwd: "/tmp/proj", agyBin: "/x/agy", spawn: (c) => { cmd = c; return fake.spawn(); } });
+
+    assert.deepEqual(cmd.slice(-2), ["/x/agy", "acp"]);
+    assert.deepEqual(cmd.slice(0, 2), ["/bin/sh", "-c"]);
+    assert.match(cmd[2], /exec "\$0" "\$@"/);
+    await client.close();
+  });
 });
 
 async function readSseChunks(stream: ReadableStream<Uint8Array>): Promise<string[]> {
@@ -175,19 +188,28 @@ function mockAgy(opts: {
   reply?: (text: string) => string;
   usage?: Record<string, number>;
   onPrompt?: (id: number) => boolean; // return true to defer prompt response
+  askPermission?: AcpPermissionRequestParams["toolCall"]; // agy asks this before finishing the prompt
 } = {}) {
   const sid = opts.sessionId ?? "s-1";
   const fake = fakeSpawn();
   const origWrite = fake.spawn().stdin.write;
   let deferredPromptId = 0;
+  let permPromptId = 0;
 
   fake.spawn().stdin.write = (line: string) => {
     origWrite(line);
-    const msg = JSON.parse(line) as { id?: number; method?: string; params?: { sessionId?: string; prompt?: Array<{ text: string }> } };
+    const msg = JSON.parse(line) as {
+      id?: number; method?: string; result?: { outcome?: { optionId?: string } };
+      params?: { sessionId?: string; prompt?: Array<{ text: string }> };
+    };
     const reply = (payload: Record<string, unknown>) =>
       queueMicrotask(() => fake.pushStdout(JSON.stringify({ jsonrpc: "2.0", ...payload }) + "\n"));
 
-    if (msg.method === "initialize") {
+    if (msg.id === 900 && msg.result) {
+      // Our plugin answered agy's permission request: finish the paused prompt.
+      reply({ method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { text: `perm:${msg.result.outcome?.optionId}` } } } });
+      reply({ id: permPromptId, result: { stopReason: "end_turn" } });
+    } else if (msg.method === "initialize") {
       if (opts.initError) reply({ id: msg.id, error: { code: -32000, message: opts.initError } });
       else reply({ id: msg.id, result: { protocolVersion: 1 } });
     } else if (msg.method === "session/new") {
@@ -195,6 +217,14 @@ function mockAgy(opts: {
     } else if (msg.method === "session/resume" || msg.method === "session/set_config_option") {
       reply({ id: msg.id, result: {} });
     } else if (msg.method === "session/prompt") {
+      if (opts.askPermission && !permPromptId) {
+        permPromptId = msg.id!;
+        reply({
+          id: 900, method: "session/request_permission",
+          params: { sessionId: sid, toolCall: opts.askPermission, options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }] },
+        });
+        return;
+      }
       if (opts.onPrompt?.(msg.id!)) {
         deferredPromptId = msg.id!;
         return;
@@ -361,81 +391,101 @@ describe("AcpSessionManager", () => {
   });
 });
 
+describe("interactive permissions (Step 7)", () => {
+  const pytest = { kind: "execute", name: "run_command", rawInput: { CommandLine: "pytest" } };
+  const parse = (frames: string[]) => frames.slice(0, -1).map((f) => JSON.parse(f.replace(/^data: /, "")));
+
+  for (const answer of ["allow", "deny"] as const) {
+    it(`parks agy on a command, ends HTTP #1 with agy_approve, and resumes on HTTP #2 (${answer})`, async () => {
+      const fake = mockAgy({ sessionId: "s-perm", askPermission: pytest });
+      let parked: AcpSession | undefined;
+
+      // HTTP #1: agy asks permission -> stream ends with an agy_approve tool call, agy stays paused.
+      const f1 = await readSseChunks(createAcpSseStream({
+        cwd: "/tmp/p", model: "m", prompt: "run tests", completionId: "c-1", created: 1,
+        spawn: fake.spawn, keepAlive: true, onPark: ({ session }) => { parked = session; },
+      }));
+      const p1 = parse(f1);
+      assert.equal(f1.at(-1), "data: [DONE]");
+      const call = p1.find((p) => p.choices?.[0]?.delta?.tool_calls)?.choices[0].delta.tool_calls[0];
+      assert.equal(call.function.name, AGY_APPROVE_TOOL);
+      assert.match(call.function.arguments, /pytest/);
+      assert.equal(p1.at(-1).choices[0].finish_reason, "tool_calls");
+      assert.equal(fake.wasKilled(), false);
+      assert.equal(fake.sent().some((m) => m.id === 900), false); // agy still waiting
+
+      // HTTP #2: user's answer goes back to agy, rest of the same turn streams here.
+      const f2 = await readSseChunks(createAcpSseStream({
+        cwd: "/tmp/p", model: "m", prompt: "", completionId: "c-2", created: 2,
+        spawn: fake.spawn, keepAlive: true, session: parked, permissionAnswer: answer,
+      }));
+      assert.ok(f2.some((f) => f.includes(`perm:${answer}`)));
+      assert.equal(parse(f2).at(-1).choices[0].finish_reason, "stop");
+      assert.deepEqual(fake.sent().find((m) => m.id === 900)?.result, { outcome: { outcome: "selected", optionId: answer } });
+      assert.equal(fake.sent().filter((m) => m.method === "session/prompt").length, 1);
+      await parked?.client?.close();
+    });
+  }
+
+  it("a new user message instead of an answer rejects the old question, cancels it, and runs the new message", async () => {
+    const fake = mockAgy({ sessionId: "s-new", askPermission: pytest, reply: (t) => `echo:${t}` });
+    let parked: AcpSession | undefined;
+    await readSseChunks(createAcpSseStream({
+      cwd: "/tmp/p", model: "m", prompt: "run tests", completionId: "c-1", created: 1,
+      spawn: fake.spawn, keepAlive: true, onPark: ({ session }) => { parked = session; },
+    }));
+    const f2 = await readSseChunks(createAcpSseStream({
+      cwd: "/tmp/p", model: "m", prompt: "do something else", completionId: "c-2", created: 2,
+      spawn: fake.spawn, keepAlive: true, session: parked,
+    }));
+    assert.equal(fake.sent().find((m) => m.id === 900)?.result?.outcome?.optionId, "deny");
+    assert.equal(fake.sent().some((m) => m.method === "session/cancel"), true);
+    assert.ok(f2.some((f) => f.includes("echo:do something else")));
+    assert.equal(fake.sent().filter((m) => m.method === "session/prompt").length, 2);
+    await parked?.client?.close();
+  });
+
+  it("on timeout denies, cancels, and stops agy; a late answer gets an 'expired' message", async () => {
+    const fake = mockAgy({ sessionId: "s-late", askPermission: pytest });
+    let parked: AcpSession | undefined;
+    await readSseChunks(createAcpSseStream({
+      cwd: "/tmp/p", model: "m", prompt: "run tests", completionId: "c-1", created: 1,
+      spawn: fake.spawn, keepAlive: true, permissionTimeoutMs: 20, onPark: ({ session }) => { parked = session; },
+    }));
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(fake.sent().find((m) => m.id === 900)?.result?.outcome?.optionId, "deny");
+    assert.equal(fake.sent().some((m) => m.method === "session/cancel"), true);
+    assert.equal(fake.wasKilled(), true);
+
+    const late = await readSseChunks(createAcpSseStream({
+      cwd: "/tmp/p", model: "m", prompt: "", completionId: "c-2", created: 2,
+      session: parked, permissionAnswer: "allow",
+    }));
+    assert.ok(late.some((f) => /expired/.test(f)));
+    assert.equal(late.at(-1), "data: [DONE]");
+  });
+});
+
 describe("decidePermission", () => {
   const options = [
     { optionId: "allow", kind: "allow_once", name: "Allow" },
     { optionId: "deny", kind: "reject_once", name: "Deny" },
   ];
+  const perm = (toolCall: AcpPermissionRequestParams["toolCall"], home?: string) =>
+    decidePermission({ sessionId: "s-1", toolCall, options }, "/tmp/proj", home);
 
-  it("allows execute commands and in-workspace reads/edits", () => {
-    assert.equal(
-      decidePermission(
-        { sessionId: "s-1", toolCall: { kind: "execute", name: "run_command", rawInput: { CommandLine: "pytest" } }, options },
-        "/tmp/proj",
-      ),
-      "allow",
-    );
-    assert.equal(
-      decidePermission(
-        { sessionId: "s-1", toolCall: { kind: "read", name: "read_file", locations: [{ path: "/tmp/proj/src/a.ts" }] }, options },
-        "/tmp/proj",
-      ),
-      "allow",
-    );
-    assert.equal(
-      decidePermission(
-        {
-          sessionId: "s-1",
-          toolCall: { kind: "read", name: "read_file", locations: [{ path: "/home/user/.gemini/skills/py/SKILL.md" }] },
-          options,
-        },
-        "/tmp/proj",
-        "/home/user",
-      ),
-      "allow",
-    );
+  it("auto-allows in-workspace reads/edits and read-only ~/.gemini/skills", () => {
+    assert.equal(perm({ kind: "read", name: "read_file", locations: [{ path: "/tmp/proj/src/a.ts" }] }), "allow");
+    assert.equal(perm({ kind: "edit", name: "write_file", rawInput: { Path: "/tmp/proj/a.py" } }), "allow");
+    assert.equal(perm({ kind: "read", name: "read_file", locations: [{ path: "/home/user/.gemini/skills/py/SKILL.md" }] }, "/home/user"), "allow");
   });
 
-  it("denies outside-workspace reads, skill edits, traversal, sibling prefix, and unknown kinds", () => {
-    assert.equal(
-      decidePermission(
-        {
-          sessionId: "s-1",
-          toolCall: { kind: "edit", name: "write_file", rawInput: { Path: "/home/user/.gemini/skills/py/SKILL.md" } },
-          options,
-        },
-        "/tmp/proj",
-        "/home/user",
-      ),
-      "deny",
-    );
-    assert.equal(
-      decidePermission(
-        { sessionId: "s-1", toolCall: { kind: "read", name: "read_file", rawInput: { Path: "/etc/passwd" } }, options },
-        "/tmp/proj",
-      ),
-      "deny",
-    );
-    assert.equal(
-      decidePermission(
-        { sessionId: "s-1", toolCall: { kind: "read", name: "read_file", locations: [{ path: "/tmp/proj/../secret.txt" }] }, options },
-        "/tmp/proj",
-      ),
-      "deny",
-    );
-    assert.equal(
-      decidePermission(
-        { sessionId: "s-1", toolCall: { kind: "read", name: "read_file", rawInput: { Path: "/tmp/proj2/file.txt" } }, options },
-        "/tmp/proj",
-      ),
-      "deny",
-    );
-    assert.equal(
-      decidePermission(
-        { sessionId: "s-1", toolCall: { kind: "other", name: "mystery" }, options },
-        "/tmp/proj",
-      ),
-      "deny",
-    );
+  it("asks the user for commands, outside-workspace access, skill edits, traversal, sibling prefix, and unknown tools", () => {
+    assert.equal(perm({ kind: "execute", name: "run_command", rawInput: { CommandLine: "pytest" } }), "ask");
+    assert.equal(perm({ kind: "edit", name: "write_file", rawInput: { Path: "/home/user/.gemini/skills/py/SKILL.md" } }, "/home/user"), "ask");
+    assert.equal(perm({ kind: "read", name: "read_file", rawInput: { Path: "/etc/passwd" } }), "ask");
+    assert.equal(perm({ kind: "read", name: "read_file", locations: [{ path: "/tmp/proj/../secret.txt" }] }), "ask");
+    assert.equal(perm({ kind: "read", name: "read_file", rawInput: { Path: "/tmp/proj2/file.txt" } }), "ask");
+    assert.equal(perm({ kind: "other", name: "mystery" }), "ask");
   });
 });

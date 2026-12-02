@@ -1,5 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   AcpClient,
   AcpSessionManager,
@@ -162,100 +165,85 @@ describe("AcpClient", () => {
 });
 
 async function readSseChunks(stream: ReadableStream<Uint8Array>): Promise<string[]> {
-  const text = await new Response(stream).text();
-  return text.split("\n\n").filter(Boolean);
+  return (await new Response(stream).text()).split("\n\n").filter(Boolean);
+}
+
+function mockAgy(opts: {
+  sessionId?: string;
+  initError?: string;
+  thought?: string;
+  reply?: (text: string) => string;
+  usage?: Record<string, number>;
+  onPrompt?: (id: number) => boolean; // return true to defer prompt response
+} = {}) {
+  const sid = opts.sessionId ?? "s-1";
+  const fake = fakeSpawn();
+  const origWrite = fake.spawn().stdin.write;
+  let deferredPromptId = 0;
+
+  fake.spawn().stdin.write = (line: string) => {
+    origWrite(line);
+    const msg = JSON.parse(line) as { id?: number; method?: string; params?: { sessionId?: string; prompt?: Array<{ text: string }> } };
+    const reply = (payload: Record<string, unknown>) =>
+      queueMicrotask(() => fake.pushStdout(JSON.stringify({ jsonrpc: "2.0", ...payload }) + "\n"));
+
+    if (msg.method === "initialize") {
+      if (opts.initError) reply({ id: msg.id, error: { code: -32000, message: opts.initError } });
+      else reply({ id: msg.id, result: { protocolVersion: 1 } });
+    } else if (msg.method === "session/new") {
+      reply({ id: msg.id, result: { sessionId: sid } });
+    } else if (msg.method === "session/resume" || msg.method === "session/set_config_option") {
+      reply({ id: msg.id, result: {} });
+    } else if (msg.method === "session/prompt") {
+      if (opts.onPrompt?.(msg.id!)) {
+        deferredPromptId = msg.id!;
+        return;
+      }
+      const txt = msg.params?.prompt?.[0]?.text ?? "";
+      const activeSid = msg.params?.sessionId ?? sid;
+      if (opts.thought) reply({ method: "session/update", params: { sessionId: activeSid, update: { sessionUpdate: "agent_thought_chunk", content: { text: opts.thought } } } });
+      reply({ method: "session/update", params: { sessionId: activeSid, update: { sessionUpdate: "agent_message_chunk", content: { text: opts.reply ? opts.reply(txt) : "ok" } } } });
+      reply({ id: msg.id, result: { stopReason: "end_turn", ...(opts.usage ? { usage: opts.usage } : {}) } });
+    } else if (msg.method === "session/cancel" && deferredPromptId) {
+      reply({ id: deferredPromptId, result: { stopReason: "cancelled" } });
+    }
+  };
+  return fake;
 }
 
 describe("createAcpSseStream", () => {
   it("streams reasoning_content, content, mapped usage, and [DONE]", async () => {
-    const fake = fakeSpawn();
-    const origWrite = fake.spawn().stdin.write;
-    fake.spawn().stdin.write = (line: string) => {
-      origWrite(line);
-      const msg = JSON.parse(line) as { id?: number; method?: string };
-      if (msg.method === "initialize") {
-        queueMicrotask(() => fake.pushStdout(`{"jsonrpc":"2.0","id":${msg.id},"result":{"protocolVersion":1}}\n`));
-      } else if (msg.method === "session/new") {
-        queueMicrotask(() => fake.pushStdout(`{"jsonrpc":"2.0","id":${msg.id},"result":{"sessionId":"s-1"}}\n`));
-      } else if (msg.method === "session/set_config_option") {
-        queueMicrotask(() => fake.pushStdout(`{"jsonrpc":"2.0","id":${msg.id},"result":{}}\n`));
-      } else if (msg.method === "session/prompt") {
-        queueMicrotask(() => {
-          fake.pushStdout(JSON.stringify({
-            jsonrpc: "2.0",
-            method: "session/update",
-            params: { sessionId: "s-1", update: { sessionUpdate: "agent_thought_chunk", content: { text: "plan" } } },
-          }) + "\n");
-          fake.pushStdout(JSON.stringify({
-            jsonrpc: "2.0",
-            method: "session/update",
-            params: { sessionId: "s-1", update: { sessionUpdate: "agent_message_chunk", content: { text: "Hi!" } } },
-          }) + "\n");
-          fake.pushStdout(JSON.stringify({
-            jsonrpc: "2.0",
-            id: msg.id,
-            result: {
-              stopReason: "end_turn",
-              usage: { inputTokens: 100, cachedReadTokens: 400, outputTokens: 10, thoughtTokens: 5, totalTokens: 515 },
-            },
-          }) + "\n");
-        });
-      }
-    };
-
-    const stream = createAcpSseStream({
-      cwd: "/tmp/proj",
-      model: "gemini-3.8-flash-low",
-      permissionMode: "accept-edits",
-      prompt: "say hi",
-      completionId: "chatcmpl-1",
-      created: 123,
-      spawn: fake.spawn,
+    const fake = mockAgy({
+      thought: "plan",
+      reply: () => "Hi!",
+      usage: { inputTokens: 100, cachedReadTokens: 400, outputTokens: 10, thoughtTokens: 5, totalTokens: 515 },
     });
+    const frames = await readSseChunks(createAcpSseStream({
+      cwd: "/tmp/proj", model: "gemini-3.8-flash-low", permissionMode: "accept-edits",
+      prompt: "say hi", completionId: "chatcmpl-1", created: 123, spawn: fake.spawn,
+    }));
 
-    const frames = await readSseChunks(stream);
     assert.equal(frames.at(-1), "data: [DONE]");
     const payloads = frames.slice(0, -1).map((f) => JSON.parse(f.replace(/^data: /, "")));
-
     assert.equal(payloads[0].choices[0].delta.role, "assistant");
     assert.equal(payloads[1].choices[0].delta.reasoning_content, "plan");
     assert.equal(payloads[2].choices[0].delta.content, "Hi!");
     assert.equal(payloads[3].choices[0].finish_reason, "stop");
     assert.deepEqual(payloads[3].usage, {
-      prompt_tokens: 500,
-      completion_tokens: 15,
-      total_tokens: 515,
-      prompt_tokens_details: { cached_tokens: 400 },
-      completion_tokens_details: { reasoning_tokens: 5 },
+      prompt_tokens: 500, completion_tokens: 15, total_tokens: 515,
+      prompt_tokens_details: { cached_tokens: 400 }, completion_tokens_details: { reasoning_tokens: 5 },
     });
     assert.equal(fake.wasKilled(), true);
   });
 
   it("emits an SSE error frame and [DONE] when ACP fails", async () => {
-    const fake = fakeSpawn();
-    const origWrite = fake.spawn().stdin.write;
-    fake.spawn().stdin.write = (line: string) => {
-      origWrite(line);
-      const msg = JSON.parse(line) as { id?: number; method?: string };
-      if (msg.method === "initialize") {
-        queueMicrotask(() => fake.pushStdout(`{"jsonrpc":"2.0","id":${msg.id},"error":{"code":-32000,"message":"Auth failed"}}\n`));
-      }
-    };
-
-    const stream = createAcpSseStream({
-      cwd: "/tmp/proj",
-      model: "gemini-3.8-flash-low",
-      permissionMode: "accept-edits",
-      prompt: "say hi",
-      completionId: "chatcmpl-2",
-      created: 123,
-      spawn: fake.spawn,
-    });
-
-    const frames = await readSseChunks(stream);
+    const fake = mockAgy({ initError: "Model unavailable" });
+    const frames = await readSseChunks(createAcpSseStream({
+      cwd: "/tmp/proj", model: "gemini-3.8-flash-low", permissionMode: "accept-edits",
+      prompt: "say hi", completionId: "chatcmpl-2", created: 123, spawn: fake.spawn,
+    }));
     assert.equal(frames.at(-1), "data: [DONE]");
-    const errPayload = JSON.parse(frames[1].replace(/^data: /, ""));
-    assert.match(errPayload.error.message, /Auth failed/);
+    assert.match(JSON.parse(frames[1].replace(/^data: /, "")).error.message, /Model unavailable/);
     assert.equal(fake.wasKilled(), true);
   });
 });
@@ -263,71 +251,25 @@ describe("createAcpSseStream", () => {
 describe("AcpSessionManager", () => {
   it("reuses one live process across turns, switches model on change, and deletes prior hash", async () => {
     let spawnCount = 0;
-    const fake = fakeSpawn();
-    const origWrite = fake.spawn().stdin.write;
-    fake.spawn().stdin.write = (line: string) => {
-      origWrite(line);
-      const msg = JSON.parse(line) as { id?: number; method?: string; params?: { prompt?: Array<{ text: string }> } };
-      if (msg.method === "initialize") {
-        queueMicrotask(() => fake.pushStdout(`{"jsonrpc":"2.0","id":${msg.id},"result":{"protocolVersion":1}}\n`));
-      } else if (msg.method === "session/new") {
-        queueMicrotask(() => fake.pushStdout(`{"jsonrpc":"2.0","id":${msg.id},"result":{"sessionId":"s-live"}}\n`));
-      } else if (msg.method === "session/set_config_option") {
-        queueMicrotask(() => fake.pushStdout(`{"jsonrpc":"2.0","id":${msg.id},"result":{}}\n`));
-      } else if (msg.method === "session/prompt") {
-        const txt = msg.params?.prompt?.[0]?.text ?? "";
-        queueMicrotask(() => {
-          fake.pushStdout(JSON.stringify({
-            jsonrpc: "2.0",
-            method: "session/update",
-            params: { sessionId: "s-live", update: { sessionUpdate: "agent_message_chunk", content: { text: `echo:${txt}` } } },
-          }) + "\n");
-          fake.pushStdout(`{"jsonrpc":"2.0","id":${msg.id},"result":{"stopReason":"end_turn"}}\n`);
-        });
-      }
-    };
-
-    const countingSpawn = () => {
-      spawnCount++;
-      return fake.spawn();
-    };
-
+    const fake = mockAgy({ sessionId: "s-live", reply: (t) => `echo:${t}` });
+    const countingSpawn = () => { spawnCount++; return fake.spawn(); };
     const mgr = new AcpSessionManager();
 
-    // Turn 1 (new session)
-    const s1 = createAcpSseStream({
-      cwd: "/tmp/proj",
-      model: "gemini-3.8-flash-low",
-      permissionMode: "accept-edits",
-      prompt: "remember MANGO-42",
-      completionId: "c-1",
-      created: 1,
-      spawn: countingSpawn,
-      keepAlive: true,
-      onFinish: ({ session }) => mgr.save(session, "hash-turn1"),
-    });
-    const frames1 = await readSseChunks(s1);
-    assert.ok(frames1.some((f) => f.includes("echo:remember MANGO-42")));
+    const f1 = await readSseChunks(createAcpSseStream({
+      cwd: "/tmp/proj", model: "gemini-3.8-flash-low", permissionMode: "accept-edits",
+      prompt: "remember MANGO-42", completionId: "c-1", created: 1, spawn: countingSpawn,
+      keepAlive: true, onFinish: ({ session }) => mgr.save(session, "hash-turn1"),
+    }));
+    assert.ok(f1.some((f) => f.includes("echo:remember MANGO-42")));
     assert.equal(spawnCount, 1);
     assert.equal(fake.wasKilled(), false);
-    assert.ok(mgr.lookup("hash-turn1"));
 
-    // Turn 2 (reuse live session + switch model)
-    const existing = mgr.lookup("hash-turn1");
-    const s2 = createAcpSseStream({
-      cwd: "/tmp/proj",
-      model: "gemini-4-hydrogen-medium",
-      permissionMode: "accept-edits",
-      prompt: "what was the code?",
-      completionId: "c-2",
-      created: 2,
-      spawn: countingSpawn,
-      session: existing,
-      keepAlive: true,
-      onFinish: ({ session }) => mgr.save(session, "hash-turn2"),
-    });
-    const frames2 = await readSseChunks(s2);
-    assert.ok(frames2.some((f) => f.includes("echo:what was the code?")));
+    const f2 = await readSseChunks(createAcpSseStream({
+      cwd: "/tmp/proj", model: "gemini-4-hydrogen-medium", permissionMode: "accept-edits",
+      prompt: "what was the code?", completionId: "c-2", created: 2, spawn: countingSpawn,
+      session: mgr.lookup("hash-turn1"), keepAlive: true, onFinish: ({ session }) => mgr.save(session, "hash-turn2"),
+    }));
+    assert.ok(f2.some((f) => f.includes("echo:what was the code?")));
     assert.equal(spawnCount, 1);
     assert.equal(mgr.lookup("hash-turn1"), undefined);
     assert.ok(mgr.lookup("hash-turn2"));
@@ -335,19 +277,87 @@ describe("AcpSessionManager", () => {
     const sent = fake.sent();
     assert.equal(sent.filter((m) => m.method === "initialize").length, 1);
     assert.equal(sent.filter((m) => m.method === "session/new").length, 1);
-    const modelSets = sent.filter(
-      (m) => m.method === "session/set_config_option" && (m.params as { configId?: string })?.configId === "model",
-    );
     assert.deepEqual(
-      modelSets.map((m) => (m.params as { value: string }).value),
+      sent.filter((m) => m.method === "session/set_config_option" && (m.params as { configId?: string })?.configId === "model")
+        .map((m) => (m.params as { value: string }).value),
       ["gemini-3.8-flash-low", "gemini-4-hydrogen-medium"],
     );
 
-    // Unexpected exit evicts from manager
     fake.finish(1);
     await new Promise((r) => setTimeout(r, 10));
-    assert.equal(mgr.lookup("hash-turn2"), undefined);
+    assert.equal(mgr.lookup("hash-turn2")?.client, undefined);
+    assert.equal(mgr.lookup("hash-turn2")?.sessionId, "s-live");
     await mgr.closeAll();
+  });
+
+  it("persists sessions to disk and reloads via session/resume after restart", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "acp-store-"));
+    const storePath = join(dir, "sessions.json");
+    try {
+      const fake1 = mockAgy({ sessionId: "s-persist" });
+      const mgr1 = new AcpSessionManager({ storePath });
+      await readSseChunks(createAcpSseStream({
+        cwd: "/tmp/proj", model: "gemini-3.8-flash-low", prompt: "hi", completionId: "c-1", created: 1,
+        spawn: fake1.spawn, manager: mgr1, keepAlive: true, onFinish: ({ session }) => mgr1.save(session, "h-1"),
+      }));
+      await mgr1.closeAll();
+      assert.equal(fake1.wasKilled(), true);
+
+      const mgr2 = new AcpSessionManager({ storePath });
+      const loaded = mgr2.lookup("h-1");
+      assert.equal(loaded?.client, undefined);
+      assert.equal(loaded?.sessionId, "s-persist");
+
+      const fake2 = mockAgy({ sessionId: "s-should-not-new" });
+      await readSseChunks(createAcpSseStream({
+        cwd: "/tmp/proj", model: "gemini-3.8-flash-low", prompt: "follow-up", completionId: "c-2", created: 2,
+        spawn: fake2.spawn, manager: mgr2, session: loaded, keepAlive: true, onFinish: ({ session }) => mgr2.save(session, "h-2"),
+      }));
+      assert.equal(fake2.sent().some((m) => m.method === "session/resume"), true);
+      assert.equal(fake2.sent().some((m) => m.method === "session/new"), false);
+      await mgr2.closeAll();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("stops idle process after idleMs and enforces maxLiveProcesses cap", async () => {
+    const fakes: Array<ReturnType<typeof fakeSpawn>> = [];
+    const spawnNext = () => { const f = fakeSpawn(); fakes.push(f); return f.spawn(); };
+    const mgr = new AcpSessionManager({ maxLiveProcesses: 2, idleMs: 40 });
+
+    mgr.save({ client: new AcpClient({ cwd: "/tmp/p", spawn: spawnNext }), sessionId: "s1", model: "m", permissionMode: "", key: "", updatedAtMs: 1, busy: false }, "k1");
+    mgr.save({ client: new AcpClient({ cwd: "/tmp/p", spawn: spawnNext }), sessionId: "s2", model: "m", permissionMode: "", key: "", updatedAtMs: 2, busy: false }, "k2");
+
+    mgr.enforceLiveCap();
+    assert.equal(fakes[0].wasKilled(), true);
+    assert.equal(fakes[1].wasKilled(), false);
+    assert.equal(mgr.lookup("k1")?.sessionId, "s1");
+    assert.equal(mgr.lookup("k1")?.client, undefined);
+
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(fakes[1].wasKilled(), true);
+    assert.equal(mgr.lookup("k2")?.sessionId, "s2");
+    assert.equal(mgr.lookup("k2")?.client, undefined);
+    await mgr.closeAll();
+  });
+
+  it("sends session/cancel on AbortSignal and retries once on crash/auth error", async () => {
+    const ac = new AbortController();
+    const fakeCancel = mockAgy({ sessionId: "s-abort", onPrompt: () => { queueMicrotask(() => ac.abort()); return true; } });
+    await readSseChunks(createAcpSseStream({
+      cwd: "/tmp/p", model: "gemini-3.8-flash-low", prompt: "long", completionId: "c-abort", created: 1,
+      spawn: fakeCancel.spawn, signal: ac.signal,
+    }));
+    assert.equal(fakeCancel.sent().some((m) => m.method === "session/cancel"), true);
+
+    let attempts = 0;
+    const retryFrames = await readSseChunks(createAcpSseStream({
+      cwd: "/tmp/p", model: "gemini-3.8-flash-low", prompt: "hi", completionId: "c-retry", created: 1,
+      spawn: () => (++attempts === 1 ? mockAgy({ initError: "Authentication required" }) : mockAgy({ reply: () => "recovered" })).spawn(),
+    }));
+    assert.equal(attempts, 2);
+    assert.ok(retryFrames.some((f) => f.includes("recovered")));
   });
 });
 

@@ -240,7 +240,16 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
     .map((p) => resolve(p));
 
   const sessionMap = new Map<string, SessionEntry>();
-  const acpSessions = new AcpSessionManager();
+  const acpSessions = new AcpSessionManager({
+    storePath: join(userHome, ".local", "share", "opencode", "agy-acp-sessions.json"),
+    idleMs: conversationTtlMs,
+  });
+  const onProcessExit = () => {
+    void acpSessions.closeAll();
+  };
+  process.once("beforeExit", onProcessExit);
+  process.once("SIGINT", onProcessExit);
+  process.once("SIGTERM", onProcessExit);
   const auditRing: Array<Record<string, any>> = [];
   let modelCache: Record<string, string> = {};
   let modelCacheTs = 0;
@@ -1166,9 +1175,12 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
         prompt: acpPrompt,
         completionId,
         created,
+        manager: acpSessions,
         session: existingAcpSession,
         keepAlive: true,
-        async onFinish({ session, sessionId, responseText, stopReason, usage, rawUsage }) {
+        signal: req.signal,
+        async onFinish({ session, responseText, stopReason, usage, rawUsage }) {
+          const sessionId = session.sessionId;
           if (responseText) {
             acpSessions.save(session, hashPrefix(workspaceDir, [...canonicalTurns, ["assistant", responseText]]));
           }
@@ -1369,6 +1381,10 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
   }
 
   function stopServer() {
+    process.off("beforeExit", onProcessExit);
+    process.off("SIGINT", onProcessExit);
+    process.off("SIGTERM", onProcessExit);
+    void acpSessions.closeAll();
     if (embeddedServer) {
       embeddedServer.stop(true);
       embeddedServer = null;

@@ -1,5 +1,6 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 export interface AcpProcess {
   stdin: { write(data: string): unknown; flush?: () => void; end(): void };
@@ -137,6 +138,10 @@ export class AcpClient {
     return this.request<{ sessionId: string; [key: string]: unknown }>("session/new", { cwd, mcpServers: [] });
   }
 
+  resumeSession(sessionId: string, cwd: string = this.opts.cwd) {
+    return this.request<Record<string, unknown>>("session/resume", { sessionId, cwd, mcpServers: [] });
+  }
+
   setConfigOption(sessionId: string, configId: string, value: string) {
     return this.request<Record<string, unknown>>("session/set_config_option", { sessionId, configId, value });
   }
@@ -146,6 +151,10 @@ export class AcpClient {
       "session/prompt",
       { sessionId, prompt: [{ type: "text", text }] },
     );
+  }
+
+  cancel(sessionId: string): void {
+    this.notify("session/cancel", { sessionId });
   }
 
   get isClosed(): boolean {
@@ -222,46 +231,139 @@ export class AcpClient {
 }
 
 export interface AcpSession {
-  client: AcpClient;
+  client?: AcpClient;
   sessionId: string;
   model: string;
   permissionMode: string;
   key: string;
+  updatedAtMs: number;
+  busy: boolean;
 }
 
 export class AcpSessionManager {
   private sessions = new Map<string, AcpSession>();
+  private timers = new Map<AcpSession, ReturnType<typeof setTimeout>>();
   private watched = new WeakSet<AcpClient>();
+  private readonly storePath?: string;
+  private readonly maxLive: number;
+  private readonly idleMs: number;
+
+  constructor(options: { storePath?: string; maxLiveProcesses?: number; idleMs?: number } = {}) {
+    this.storePath = options.storePath;
+    this.maxLive = options.maxLiveProcesses ?? 4;
+    this.idleMs = options.idleMs ?? 15 * 60 * 1000;
+    this.loadFromDisk();
+  }
 
   lookup(prevKey: string): AcpSession | undefined {
     const s = this.sessions.get(prevKey);
     if (!s) return undefined;
-    if (s.client.isClosed) {
-      this.sessions.delete(prevKey);
-      return undefined;
-    }
+    if (s.client?.isClosed) s.client = undefined;
     return s;
   }
 
+  enforceLiveCap(exclude?: AcpSession): void {
+    while (true) {
+      const live = [...this.sessions.values()].filter((s) => s !== exclude && s.client && !s.client.isClosed);
+      if (live.length < this.maxLive) return;
+      const oldestIdle = live.filter((s) => !s.busy).sort((a, b) => a.updatedAtMs - b.updatedAtMs)[0];
+      if (!oldestIdle) return;
+      this.stopProcess(oldestIdle);
+    }
+  }
+
   save(session: AcpSession, nextKey: string): void {
-    if (!nextKey || session.client.isClosed) return;
+    if (!nextKey) return;
     if (session.key && this.sessions.get(session.key) === session) {
       this.sessions.delete(session.key);
     }
     session.key = nextKey;
+    session.updatedAtMs = Date.now();
+    session.busy = false;
     this.sessions.set(nextKey, session);
-    if (!this.watched.has(session.client)) {
-      this.watched.add(session.client);
-      void session.client.exited.then(() => {
-        if (this.sessions.get(session.key) === session) this.sessions.delete(session.key);
-      });
+    if (session.client && !session.client.isClosed) {
+      this.scheduleIdleStop(session);
+      if (!this.watched.has(session.client)) {
+        const client = session.client;
+        this.watched.add(client);
+        void client.exited.then(() => {
+          if (session.client === client) session.client = undefined;
+        });
+      }
     }
+    this.persist();
   }
 
   async closeAll(): Promise<void> {
-    const all = [...this.sessions.values()];
-    this.sessions.clear();
-    await Promise.all(all.map((s) => s.client.close()));
+    for (const t of this.timers.values()) clearTimeout(t);
+    this.timers.clear();
+    const clients: AcpClient[] = [];
+    for (const s of this.sessions.values()) {
+      if (s.client) {
+        clients.push(s.client);
+        s.client = undefined;
+      }
+    }
+    await Promise.all(clients.map((c) => c.close()));
+  }
+
+  private stopProcess(session: AcpSession): void {
+    const t = this.timers.get(session);
+    if (t) clearTimeout(t);
+    this.timers.delete(session);
+    const client = session.client;
+    session.client = undefined;
+    if (client) void client.close();
+  }
+
+  private scheduleIdleStop(session: AcpSession): void {
+    const prev = this.timers.get(session);
+    if (prev) clearTimeout(prev);
+    const timer = setTimeout(() => {
+      this.timers.delete(session);
+      if (!session.busy) this.stopProcess(session);
+    }, this.idleMs);
+    timer.unref?.();
+    this.timers.set(session, timer);
+  }
+
+  private loadFromDisk(): void {
+    if (!this.storePath || !existsSync(this.storePath)) return;
+    try {
+      const raw = JSON.parse(readFileSync(this.storePath, "utf-8")) as Record<
+        string,
+        { sessionId?: string; updatedAtMs?: number }
+      >;
+      for (const [key, v] of Object.entries(raw || {})) {
+        if (!v?.sessionId) continue;
+        this.sessions.set(key, {
+          sessionId: v.sessionId,
+          model: "",
+          permissionMode: "",
+          key,
+          updatedAtMs: Number(v.updatedAtMs || 0),
+          busy: false,
+        });
+      }
+    } catch {
+      // Ignore corrupt/unreadable session store on startup.
+    }
+  }
+
+  private persist(): void {
+    if (!this.storePath) return;
+    try {
+      mkdirSync(dirname(this.storePath), { recursive: true });
+      const data: Record<string, { sessionId: string; updatedAtMs: number }> = {};
+      for (const [key, s] of this.sessions) {
+        data[key] = { sessionId: s.sessionId, updatedAtMs: s.updatedAtMs };
+      }
+      const tmp = `${this.storePath}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify(data, null, 2), "utf-8");
+      renameSync(tmp, this.storePath);
+    } catch {
+      // Ignore disk persistence failures so active chat turns aren't disrupted.
+    }
   }
 }
 
@@ -275,12 +377,13 @@ export interface AcpSseOptions {
   prompt: string;
   completionId: string;
   created: number;
+  manager?: AcpSessionManager;
   session?: AcpSession;
   keepAlive?: boolean;
+  signal?: AbortSignal;
   onPermissionRequest?: AcpClientOptions["onPermissionRequest"];
   onFinish?: (info: {
     session: AcpSession;
-    sessionId: string;
     responseText: string;
     stopReason: string;
     usage: ReturnType<typeof mapAcpUsage>;
@@ -338,89 +441,141 @@ export function mapAcpUsage(raw: Record<string, unknown> = {}) {
   };
 }
 
+function isRetryableAcpError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /exited|closed|stdout failed|auth|login|unauthenticated|\b401\b/i.test(msg);
+}
+
+async function ensureSession(
+  opts: AcpSseOptions,
+  existing: AcpSession | undefined,
+  onUpdate: (p: AcpUpdateParams) => void,
+  onClient: (c: AcpClient) => void,
+): Promise<AcpSession> {
+  if (existing?.client && !existing.client.isClosed) {
+    onClient(existing.client);
+    existing.client.setUpdateHandler(onUpdate);
+    return existing;
+  }
+
+  opts.manager?.enforceLiveCap(existing);
+  const client = new AcpClient({
+    cwd: opts.cwd,
+    agyBin: opts.agyBin,
+    env: opts.env,
+    spawn: opts.spawn,
+    onPermissionRequest: opts.onPermissionRequest ?? ((req) => decidePermission(req, opts.cwd)),
+  });
+  onClient(client);
+  client.setUpdateHandler(onUpdate);
+  await client.initialize();
+
+  if (existing?.sessionId) {
+    try {
+      await client.resumeSession(existing.sessionId, opts.cwd);
+      existing.client = client;
+      existing.model = "";
+      existing.permissionMode = "";
+      return existing;
+    } catch {}
+  }
+  const { sessionId } = await client.newSession(opts.cwd);
+  return { client, sessionId, model: "", permissionMode: "", key: existing?.key ?? "", updatedAtMs: Date.now(), busy: true };
+}
+
 export function createAcpSseStream(opts: AcpSseOptions): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
+  let activeClient: AcpClient | undefined;
+  let activeSessionId = "";
+  let aborted = false;
+
+  const triggerCancel = () => {
+    if (aborted) return;
+    aborted = true;
+    if (activeClient && activeSessionId && !activeClient.isClosed) {
+      try { activeClient.cancel(activeSessionId); } catch {}
+    }
+  };
+
   return new ReadableStream<Uint8Array>({
     async start(controller) {
-      const send = (obj: unknown) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
+      const send = (obj: unknown) => {
+        if (aborted) return;
+        try { controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`)); } catch {}
+      };
       const chunk = (delta: Record<string, unknown>, finish_reason: string | null = null, extra: Record<string, unknown> = {}) =>
-        send({
-          id: opts.completionId,
-          object: "chat.completion.chunk",
-          created: opts.created,
-          model: opts.model,
-          choices: [{ index: 0, delta, finish_reason }],
-          ...extra,
-        });
+        send({ id: opts.completionId, object: "chat.completion.chunk", created: opts.created, model: opts.model, choices: [{ index: 0, delta, finish_reason }], ...extra });
 
       const collected: string[] = [];
+      let emittedAny = false;
       chunk({ role: "assistant", content: "" });
 
       const onUpdate = ({ update }: AcpUpdateParams) => {
         const text = (update.content as { text?: string } | undefined)?.text;
         if (!text) return;
-        if (update.sessionUpdate === "agent_thought_chunk") {
-          chunk({ reasoning_content: text });
-        } else if (update.sessionUpdate === "agent_message_chunk") {
+        emittedAny = true;
+        if (update.sessionUpdate === "agent_thought_chunk") chunk({ reasoning_content: text });
+        else if (update.sessionUpdate === "agent_message_chunk") {
           collected.push(text);
           chunk({ content: text });
         }
       };
 
-      const client =
-        opts.session?.client ??
-        new AcpClient({
-          cwd: opts.cwd,
-          agyBin: opts.agyBin,
-          env: opts.env,
-          spawn: opts.spawn,
-          onPermissionRequest: opts.onPermissionRequest ?? ((req) => decidePermission(req, opts.cwd)),
-        });
-      client.setUpdateHandler(onUpdate);
+      opts.signal?.addEventListener("abort", triggerCancel, { once: true });
+      if (opts.signal?.aborted) triggerCancel();
 
+      let session = opts.session;
       let succeeded = false;
+
       try {
-        let session = opts.session;
-        if (!session) {
-          await client.initialize();
-          const { sessionId } = await client.newSession(opts.cwd);
-          session = { client, sessionId, model: "", permissionMode: "", key: "" };
+        for (let attempt = 0; attempt < 2 && !aborted; attempt++) {
+          try {
+            session = await ensureSession(opts, session, onUpdate, (c) => { activeClient = c; });
+            const client = session.client!;
+            session.busy = true;
+            activeSessionId = session.sessionId;
+
+            if (opts.permissionMode === "accept-edits" && session.permissionMode !== "accept-edits") {
+              await client.setConfigOption(session.sessionId, "mode", "accept-edits");
+              session.permissionMode = "accept-edits";
+            }
+            if (session.model !== opts.model) {
+              await client.setConfigOption(session.sessionId, "model", opts.model);
+              session.model = opts.model;
+            }
+            const result = await client.prompt(session.sessionId, opts.prompt);
+            const rawUsage = result.usage ?? {};
+            const usage = mapAcpUsage(rawUsage);
+            succeeded = true;
+            if (!aborted) {
+              await opts.onFinish?.({ session, responseText: collected.join("").trim(), stopReason: result.stopReason || "end_turn", usage, rawUsage });
+              chunk({}, "stop", { usage });
+            }
+            break;
+          } catch (err) {
+            if (attempt === 1 || emittedAny || aborted || !isRetryableAcpError(err)) throw err;
+            if (activeClient) await activeClient.close();
+            if (session) session.client = undefined;
+            activeClient = undefined;
+          }
         }
-        if (opts.permissionMode === "accept-edits" && session.permissionMode !== "accept-edits") {
-          await client.setConfigOption(session.sessionId, "mode", "accept-edits");
-          session.permissionMode = "accept-edits";
-        }
-        if (session.model !== opts.model) {
-          await client.setConfigOption(session.sessionId, "model", opts.model);
-          session.model = opts.model;
-        }
-        const result = await client.prompt(session.sessionId, opts.prompt);
-        const rawUsage = result.usage ?? {};
-        const usage = mapAcpUsage(rawUsage);
-        succeeded = true;
-        await opts.onFinish?.({
-          session,
-          sessionId: session.sessionId,
-          responseText: collected.join("").trim(),
-          stopReason: result.stopReason || "end_turn",
-          usage,
-          rawUsage,
-        });
-        chunk({}, "stop", { usage });
       } catch (err) {
         succeeded = false;
-        send({
-          error: {
-            message: err instanceof Error ? err.message : String(err),
-            type: "AgyAcpStreamError",
-          },
-        });
+        send({ error: { message: err instanceof Error ? err.message : String(err), type: "AgyAcpStreamError" } });
       } finally {
-        client.setUpdateHandler(undefined);
-        if (!opts.keepAlive || !succeeded) await client.close();
-        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-        controller.close();
+        opts.signal?.removeEventListener("abort", triggerCancel);
+        if (session) session.busy = false;
+        activeClient?.setUpdateHandler(undefined);
+        if (activeClient && (!opts.keepAlive || !succeeded)) {
+          await activeClient.close();
+          if (session && session.client === activeClient) session.client = undefined;
+        }
+        try {
+          if (!aborted) controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          controller.close();
+        } catch {}
       }
     },
+    cancel: triggerCancel,
   });
 }

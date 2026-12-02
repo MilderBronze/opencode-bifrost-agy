@@ -247,6 +247,7 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
   const onProcessExit = () => {
     void acpSessions.closeAll();
   };
+  process.once("exit", onProcessExit);
   process.once("beforeExit", onProcessExit);
   process.once("SIGINT", onProcessExit);
   process.once("SIGTERM", onProcessExit);
@@ -1381,6 +1382,7 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
   }
 
   function stopServer() {
+    process.off("exit", onProcessExit);
     process.off("beforeExit", onProcessExit);
     process.off("SIGINT", onProcessExit);
     process.off("SIGTERM", onProcessExit);

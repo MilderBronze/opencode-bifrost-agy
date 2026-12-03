@@ -244,8 +244,16 @@ export class AcpClient {
   }
 }
 
-export const AGY_APPROVE_TOOL = "agy_approve";
-export const AGY_APPROVED = "APPROVED";
+// OpenCode 1.19 only shows Allow/Reject for its built-in tools, so we borrow `bash` (set to "ask" for the agy agent).
+// Allow runs a harmless printf whose OUTPUT is the marker; Reject never runs it, so the marker never appears.
+export const APPROVAL_TOOL = "bash";
+export const APPROVAL_MARKER = "AGY_APPROVED";
+
+export function approvalCommand(action: string, detail: string): string {
+  // agy's text only goes into a comment; strip control chars so a newline can't end the comment and run code.
+  const safe = `${action}: ${detail}`.replace(/[\x00-\x1f\x7f]+/g, " ").slice(0, 300);
+  return `printf 'AGY_%s\\n' APPROVED  # agy wants to ${safe}`;
+}
 
 type PromptResult = Awaited<ReturnType<AcpClient["prompt"]>>;
 
@@ -643,7 +651,14 @@ export function createAcpSseStream(opts: AcpSseOptions): ReadableStream<Uint8Arr
                   index: 0,
                   id: `call_${randomUUID().replace(/-/g, "").slice(0, 24)}`,
                   type: "function",
-                  function: { name: AGY_APPROVE_TOOL, arguments: JSON.stringify({ action, detail }) },
+                  function: {
+                    name: APPROVAL_TOOL,
+                    arguments: JSON.stringify({
+                      command: approvalCommand(action, detail),
+                      description: `Approve: agy wants to ${action}`,
+                      workdir: opts.cwd,
+                    }),
+                  },
                 }],
               });
               chunk({}, "tool_calls");

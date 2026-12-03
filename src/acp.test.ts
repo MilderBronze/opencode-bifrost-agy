@@ -4,9 +4,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  AGY_APPROVE_TOOL,
+  APPROVAL_MARKER,
+  APPROVAL_TOOL,
   AcpClient,
   AcpSessionManager,
+  approvalCommand,
   createAcpSseStream,
   decidePermission,
   type AcpPermissionRequestParams,
@@ -395,6 +397,13 @@ describe("interactive permissions (Step 7)", () => {
   const pytest = { kind: "execute", name: "run_command", rawInput: { CommandLine: "pytest" } };
   const parse = (frames: string[]) => frames.slice(0, -1).map((f) => JSON.parse(f.replace(/^data: /, "")));
 
+  it("approval command is a harmless printf; agy's text stays in a single-line comment", () => {
+    const cmd = approvalCommand("run_command", "pytest\nrm -rf ~\r\nreboot");
+    assert.ok(cmd.startsWith("printf 'AGY_%s\\n' APPROVED  # agy wants to run_command: "));
+    assert.equal(/[\r\n]/.test(cmd), false); // a newline would end the comment and run the rest
+    assert.equal(cmd.includes(APPROVAL_MARKER), false); // only the printf OUTPUT contains the marker
+  });
+
   for (const answer of ["allow", "deny"] as const) {
     it(`parks agy on a command, ends HTTP #1 with agy_approve, and resumes on HTTP #2 (${answer})`, async () => {
       const fake = mockAgy({ sessionId: "s-perm", askPermission: pytest });
@@ -408,8 +417,9 @@ describe("interactive permissions (Step 7)", () => {
       const p1 = parse(f1);
       assert.equal(f1.at(-1), "data: [DONE]");
       const call = p1.find((p) => p.choices?.[0]?.delta?.tool_calls)?.choices[0].delta.tool_calls[0];
-      assert.equal(call.function.name, AGY_APPROVE_TOOL);
-      assert.match(call.function.arguments, /pytest/);
+      assert.equal(call.function.name, APPROVAL_TOOL);
+      const { command } = JSON.parse(call.function.arguments);
+      assert.equal(command, approvalCommand("run_command", "pytest"));
       assert.equal(p1.at(-1).choices[0].finish_reason, "tool_calls");
       assert.equal(fake.wasKilled(), false);
       assert.equal(fake.sent().some((m) => m.id === 900), false); // agy still waiting

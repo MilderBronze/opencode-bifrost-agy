@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Agent, Integration, Model, Plugin, Provider } from "@opencode/plugin";
-import { AGY_APPROVE_TOOL, AGY_APPROVED, AcpSessionManager, createAcpSseStream } from "./acp.ts";
+import { APPROVAL_MARKER, APPROVAL_TOOL, AcpSessionManager, createAcpSseStream } from "./acp.ts";
 
 const makeProviderID = (id: string) => id as Provider.ID;
 const makeModelID = (id: string) => id as Model.ID;
@@ -1161,10 +1161,10 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
         });
       }
 
-      // HTTP #2 of a permission prompt: [..., assistant(tool_call agy_approve), tool(result of the user's click)].
+      // HTTP #2 of a permission prompt: [..., assistant(bash approval call), tool(result of the user's click)].
       const lastTurn = canonicalTurns[canonicalTurns.length - 1];
       const prevTurn = canonicalTurns[canonicalTurns.length - 2];
-      const isApprovalReply = lastTurn?.[0] === "tool" && prevTurn?.[0] === "assistant_tc" && prevTurn[1] === AGY_APPROVE_TOOL;
+      const isApprovalReply = lastTurn?.[0] === "tool" && prevTurn?.[0] === "assistant_tc" && prevTurn[1] === APPROVAL_TOOL;
       const prevAcpKey =
         canonicalTurns.length >= 2 && (lastTurn[0] === "user" || isApprovalReply)
           ? hashPrefix(workspaceDir, canonicalTurns.slice(0, -1))
@@ -1185,9 +1185,9 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
         session: existingAcpSession,
         keepAlive: true,
         signal: req.signal,
-        permissionAnswer: isApprovalReply ? (lastTurn[1].startsWith(AGY_APPROVED) ? "allow" : "deny") : undefined,
+        permissionAnswer: isApprovalReply ? (lastTurn[1].includes(APPROVAL_MARKER) ? "allow" : "deny") : undefined,
         onPark({ session }) {
-          acpSessions.save(session, hashPrefix(workspaceDir, [...canonicalTurns, ["assistant_tc", AGY_APPROVE_TOOL]]));
+          acpSessions.save(session, hashPrefix(workspaceDir, [...canonicalTurns, ["assistant_tc", APPROVAL_TOOL]]));
         },
         async onFinish({ session, responseText, stopReason, usage, rawUsage }) {
           const sessionId = session.sessionId;
@@ -1590,7 +1590,7 @@ export async function BifrostAgyPlugin(
       for (const stdAgent of ["build", "plan", "general", "explore"]) {
         cfg.agent[stdAgent] = {
           ...(cfg.model ? { model: cfg.model } : {}),
-          permission: { antigravity: "deny", [AGY_APPROVE_TOOL]: "deny" },
+          permission: { antigravity: "deny" },
           ...(cfg.agent[stdAgent] || {}),
         };
       }
@@ -1599,8 +1599,8 @@ export async function BifrostAgyPlugin(
         description: "Policy-governed Antigravity CLI agent via Gemini Enterprise (Zero-Daemon Plugin)",
         mode: "all",
         model: "bifrost-agy/agy-cli/policy-routed",
-        // "ask" makes OpenCode show its Allow/Reject dialog whenever the bridge emits an agy_approve tool call.
-        permission: { antigravity: "allow", [AGY_APPROVE_TOOL]: "ask" },
+        // bash "ask": OpenCode shows Allow/Reject for the bridge's harmless approval command (agy runs real commands itself).
+        permission: { antigravity: "allow", bash: "ask" },
         ...(cfg.agent["agy"] || {}),
       };
 
@@ -1642,13 +1642,6 @@ export async function BifrostAgyPlugin(
         async execute(_args: Record<string, never>, context: { directory: string }) {
           const report = await runtime.runDoctor(context.directory);
           return JSON.stringify(report, null, 2);
-        },
-      },
-      [AGY_APPROVE_TOOL]: {
-        description: "Internal: carries the user's Allow/Reject answer for an action agy wants to take. Emitted by the agy bridge, not by models.",
-        args: {},
-        async execute() {
-          return AGY_APPROVED;
         },
       },
     },
@@ -1982,18 +1975,6 @@ export default {
           async execute() {
             const report = await runtime.runDoctor(ctx.location.directory);
             return { content: JSON.stringify(report, null, 2) };
-          },
-        });
-        editor.add({
-          name: AGY_APPROVE_TOOL,
-          description: "Internal: carries the user's Allow/Reject answer for an action agy wants to take. Emitted by the agy bridge, not by models.",
-          input: {
-            type: "object",
-            properties: { action: { type: "string" }, detail: { type: "string" } },
-            additionalProperties: false,
-          },
-          async execute() {
-            return { content: AGY_APPROVED };
           },
         });
       });

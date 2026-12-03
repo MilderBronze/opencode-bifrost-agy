@@ -1587,6 +1587,11 @@ export async function BifrostAgyPlugin(
 
       cfg.enabled_providers = Array.from(new Set([...(cfg.enabled_providers || []), "bifrost", "bifrost-agy"]));
 
+      // By default OpenCode ends the whole loop on Reject. With this on, it sends the rejection back as the tool
+      // result (HTTP #2), the bridge answers agy "deny", and agy continues the task without that step.
+      // An explicit user setting wins.
+      cfg.experimental = { continue_loop_on_deny: true, ...(cfg.experimental || {}) };
+
       for (const stdAgent of ["build", "plan", "general", "explore"]) {
         cfg.agent[stdAgent] = {
           ...(cfg.model ? { model: cfg.model } : {}),

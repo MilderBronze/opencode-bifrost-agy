@@ -1186,6 +1186,7 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
         keepAlive: true,
         signal: req.signal,
         permissionAnswer: isApprovalReply ? (lastTurn[1].includes(APPROVAL_MARKER) ? "allow" : "deny") : undefined,
+        permissionFeedback: isApprovalReply ? lastTurn[1] : undefined,
         onPark({ session }) {
           acpSessions.save(session, hashPrefix(workspaceDir, [...canonicalTurns, ["assistant_tc", APPROVAL_TOOL]]));
         },

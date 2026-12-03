@@ -255,6 +255,17 @@ export function approvalCommand(action: string, detail: string): string {
   return `printf 'AGY_%s\\n' APPROVED  # agy wants to ${safe}`;
 }
 
+export function rejectionFollowUp(req: AcpPermissionRequestParams, feedback?: string): string {
+  const raw = req.toolCall.rawInput;
+  const action = String(req.toolCall.name ?? req.toolCall.kind ?? "tool");
+  const detail = String(raw?.CommandLine ?? raw?.Path ?? req.toolCall.locations?.[0]?.path ?? req.toolCall.title ?? "");
+  const note = feedback?.trim() ? `\nMessage from OpenCode: ${feedback.trim().slice(0, 1000)}` : "";
+  return (
+    `The user rejected your request to ${action}${detail ? `: ${detail}` : ""}. Do not retry that action.${note}\n` +
+    `Continue the user's original task without it: do the remaining parts you can, and briefly say what you skipped.`
+  );
+}
+
 type PromptResult = Awaited<ReturnType<AcpClient["prompt"]>>;
 
 // One running `session/prompt` that can outlive a single HTTP request while agy waits for the user's Allow/Reject.
@@ -417,6 +428,7 @@ export interface AcpSseOptions {
   keepAlive?: boolean;
   signal?: AbortSignal;
   permissionAnswer?: "allow" | "deny"; // set on HTTP #2: the user's click in OpenCode's dialog
+  permissionFeedback?: string; // on deny: OpenCode's tool result text (may include the user's reason)
   permissionTimeoutMs?: number; // default 5 minutes
   onPark?: (info: { session: AcpSession }) => Promise<void> | void;
   onFinish?: (info: {
@@ -545,10 +557,12 @@ export function createAcpSseStream(opts: AcpSseOptions): ReadableStream<Uint8Arr
       let emittedAny = false;
       chunk({ role: "assistant", content: "" });
 
+      let updateCount = 0;
       const onUpdate = ({ update }: AcpUpdateParams) => {
         const text = (update.content as { text?: string } | undefined)?.text;
         if (!text) return;
         emittedAny = true;
+        updateCount++;
         if (update.sessionUpdate === "agent_thought_chunk") chunk({ reasoning_content: text });
         else if (update.sessionUpdate === "agent_message_chunk") {
           collected.push(text);
@@ -630,15 +644,31 @@ export function createAcpSseStream(opts: AcpSseOptions): ReadableStream<Uint8Arr
             }
 
             // Wait for whichever comes first: agy finishes the turn, or agy needs the user's Allow/Reject.
-            const turn = s.turn;
-            const needsUser = new Promise<"park">((res) => { turn.wake = () => res("park"); });
+            let turn = s.turn;
+            const waitFor = (t: AcpTurn) => {
+              const needsUser = new Promise<"park">((res) => { t.wake = () => res("park"); });
+              return Promise.race([t.prompt, needsUser]).finally(() => { t.wake = undefined; });
+            };
+            let denied: AcpPermissionRequestParams | undefined;
+            const updatesBeforeAnswer = updateCount;
+            const outcomePromise = waitFor(turn);
             if (turn.pending && opts.permissionAnswer) {
               const p = turn.pending;
               turn.pending = undefined;
+              if (opts.permissionAnswer === "deny") denied = p.req;
               p.answer(opts.permissionAnswer === "allow");
             }
-            const outcome = await Promise.race([turn.prompt, needsUser]);
-            turn.wake = undefined;
+            let outcome = await outcomePromise;
+
+            // Real agy ends its turn as soon as a permission is rejected, saying nothing. Tell it what happened in
+            // the same session so it carries on without that step, like a model receiving a rejected tool result.
+            if (outcome !== "park" && denied && !aborted && updateCount === updatesBeforeAnswer) {
+              const followUp = client.prompt(s.sessionId, rejectionFollowUp(denied, opts.permissionFeedback));
+              followUp.catch(() => {});
+              turn = { prompt: followUp };
+              s.turn = turn;
+              outcome = await waitFor(turn);
+            }
 
             if (outcome === "park") {
               const req = turn.pending!.req;

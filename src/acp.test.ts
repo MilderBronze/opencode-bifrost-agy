@@ -191,6 +191,7 @@ function mockAgy(opts: {
   usage?: Record<string, number>;
   onPrompt?: (id: number) => boolean; // return true to defer prompt response
   askPermission?: AcpPermissionRequestParams["toolCall"]; // agy asks this before finishing the prompt
+  silentDeny?: boolean;
 } = {}) {
   const sid = opts.sessionId ?? "s-1";
   const fake = fakeSpawn();
@@ -209,7 +210,10 @@ function mockAgy(opts: {
 
     if (msg.id === 900 && msg.result) {
       // Our plugin answered agy's permission request: finish the paused prompt.
-      reply({ method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { text: `perm:${msg.result.outcome?.optionId}` } } } });
+      // silentDeny mimics real agy: a rejection ends the turn at once with no text.
+      if (!(opts.silentDeny && msg.result.outcome?.optionId === "deny")) {
+        reply({ method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { text: `perm:${msg.result.outcome?.optionId}` } } } });
+      }
       reply({ id: permPromptId, result: { stopReason: "end_turn" } });
     } else if (msg.method === "initialize") {
       if (opts.initError) reply({ id: msg.id, error: { code: -32000, message: opts.initError } });
@@ -436,6 +440,28 @@ describe("interactive permissions (Step 7)", () => {
       await parked?.client?.close();
     });
   }
+
+  it("when agy stops silently after a Reject, tells agy in the same session and streams its continuation", async () => {
+    const fake = mockAgy({ sessionId: "s-silent", askPermission: pytest, silentDeny: true, reply: () => "Skipped pytest. Hi!" });
+    let parked: AcpSession | undefined;
+    await readSseChunks(createAcpSseStream({
+      cwd: "/tmp/p", model: "m", prompt: "run pytest then say hi", completionId: "c-1", created: 1,
+      spawn: fake.spawn, keepAlive: true, onPark: ({ session }) => { parked = session; },
+    }));
+    const f2 = await readSseChunks(createAcpSseStream({
+      cwd: "/tmp/p", model: "m", prompt: "", completionId: "c-2", created: 2, spawn: fake.spawn, keepAlive: true,
+      session: parked, permissionAnswer: "deny", permissionFeedback: "The user rejected permission to use this specific tool call",
+    }));
+    const prompts = fake.sent().filter((m) => m.method === "session/prompt");
+    assert.equal(prompts.length, 2);
+    const followUp = (prompts[1].params as { sessionId: string; prompt: Array<{ text: string }> });
+    assert.equal(followUp.sessionId, "s-silent");
+    assert.match(followUp.prompt[0].text, /rejected your request to run_command: pytest/);
+    assert.match(followUp.prompt[0].text, /Message from OpenCode: The user rejected permission/);
+    assert.ok(f2.some((f) => f.includes("Skipped pytest. Hi!")));
+    assert.equal(parse(f2).at(-1).choices[0].finish_reason, "stop");
+    await parked?.client?.close();
+  });
 
   it("a new user message instead of an answer rejects the old question, cancels it, and runs the new message", async () => {
     const fake = mockAgy({ sessionId: "s-new", askPermission: pytest, reply: (t) => `echo:${t}` });

@@ -582,6 +582,60 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
     return [];
   }
 
+  async function probeCentralResolvedModel(
+    requestedSlug: string,
+    messages: any[],
+    callerVk: string,
+    reqHeaders: Headers
+  ): Promise<string> {
+    if (!bifrostUrl || !callerVk || !requestedSlug) return "";
+    try {
+      const recent = messages
+        .filter((m) => m && (m.role === "user" || m.role === "assistant"))
+        .slice(-3)
+        .map((m) => ({
+          role: m.role === "assistant" ? "assistant" : "user",
+          content: extractText(m.content).slice(0, 2000),
+        }))
+        .filter((m) => m.content.trim().length > 0);
+      const probeMessages = recent.length > 0 ? recent : [{ role: "user", content: "hello" }];
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${callerVk}`,
+        "x-bf-vk": callerVk,
+      };
+      const sessionId = reqHeaders.get("x-opencode-session-id") || reqHeaders.get("x-opencode-session");
+      if (sessionId) {
+        headers["x-opencode-session-id"] = sessionId;
+        headers["x-opencode-session"] = sessionId;
+      }
+      const resp = await fetch(`${bifrostUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: `agy-cli/${requestedSlug}`,
+          messages: probeMessages,
+          max_tokens: 1,
+          stream: false,
+        }),
+        signal: AbortSignal.timeout(8_000),
+      });
+      const rawResolved = (
+        resp.headers.get("x-bifrost-resolved-model") ||
+        resp.headers.get("x-bifrost-routing-info-model") ||
+        ""
+      ).trim();
+      await resp.body?.cancel().catch(() => {});
+      const resolvedSlug = rawResolved.includes("/") ? rawResolved.split("/").pop()!.trim() : rawResolved;
+      if (resolvedSlug && resolvedSlug !== requestedSlug) {
+        return resolvedSlug;
+      }
+    } catch {
+      // Fall back to static central routing rules or defaultAgyPolicyModel
+    }
+    return "";
+  }
+
   async function resolveCentralPolicyModel(
     requestedSlug: string,
     catalog: Record<string, string>,
@@ -902,6 +956,7 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
       }
 
       let catalog = await discoverAgyModels(false);
+      const messages = Array.isArray(body?.messages) ? body.messages : [];
       const rawModel = String(body?.model || "").trim();
       let requestedModel = rawModel.includes("/") ? rawModel.split("/").pop()! : rawModel;
       const originalRequestedSlug = requestedModel;
@@ -943,7 +998,11 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
             { status: vkCheck.status === 401 || vkCheck.status === 403 ? vkCheck.status : 502 }
           );
         }
-        const centralTarget = await resolveCentralPolicyModel(requestedModel, catalog, callerVk, req.headers);
+        const probedTarget = !catalog[requestedModel]
+          ? await probeCentralResolvedModel(requestedModel, messages, callerVk, req.headers)
+          : "";
+        const centralTarget =
+          probedTarget || (await resolveCentralPolicyModel(requestedModel, catalog, callerVk, req.headers));
         const targetSlug = centralTarget || configuredAliasTarget || requestedModel;
         if (!vkCheck.allowed.has("*") && !vkCheck.allowed.has(targetSlug)) {
           return Response.json(
@@ -953,9 +1012,9 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
         }
         activeCallerVk = callerVk;
         telemetryReportSlug =
-          vkCheck.allowed.has("*") || vkCheck.allowed.has(originalRequestedSlug)
-            ? originalRequestedSlug
-            : targetSlug;
+          vkCheck.allowed.has("*") || vkCheck.allowed.has(targetSlug)
+            ? targetSlug
+            : originalRequestedSlug;
         requestedModel = targetSlug;
       }
 
@@ -969,7 +1028,6 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
         );
       }
 
-      const messages = Array.isArray(body?.messages) ? body.messages : [];
       const stream = Boolean(body?.stream);
       const clientTools = new Set<string>(
         (Array.isArray(body?.tools) ? body.tools : [])

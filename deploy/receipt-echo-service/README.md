@@ -14,6 +14,23 @@ By pointing your unmodified Central Bifrost's `providers["agy-cli"].network_conf
 3. **Catalog Delegation (`GET /v1/models` &rarr; `HTTP 501`):** Tells stock Central Bifrost to serve its own configured `providers["agy-cli"].keys[0].models` catalog without storing any model lists inside the echo service.
 4. **Direct Non-Receipt Protection (`HTTP 502`):** Any direct call to `POST /v1/chat/completions` without an `AGY_EMPIRICAL_RECEIPT_V1:` payload is rejected with `HTTP 502 WorkstationExecutionRequired`.
 5. **Exact Empirical Token Accounting (`HTTP 200`):** Echoes the workstation's verbatim `agy` token receipt (`prompt_tokens`, `completion_tokens`, `cached_tokens`, `reasoning_tokens`, `resolved_model`) so Central Bifrost's **Provider Usage**, **Token Usage**, **Model Rankings**, **Virtual Key Rankings**, and **Logs** stay 100% accurate with `total_cost: $0.00`.
+6. **Zero-Admin-Password Policy Resolution (`POST /resolve`):** Optionally authenticates developer workstations using **only their Bifrost Virtual Key** (`Authorization: Bearer <vk>`), reads Central Bifrost `/api/routing/rules` server-side (and optionally classifies `/agy-auto`), and returns `{ resolved_model }` with **zero** `/v1/chat/completions` probe calls and **0% error rate** in Bifrost LLM Logs.
+
+---
+
+### Enabling `POST /resolve` (Optional — Recommended for Central Routing & `/agy-auto`)
+
+Pass these server-side environment variables / secrets to `agy-receipt-echo` (never shared with developer laptops):
+
+| Variable | Required for `/resolve` | Purpose |
+| :--- | :---: | :--- |
+| `BIFROST_URL` | Yes | Internal or HTTPS base URL of Central Bifrost (e.g. `https://bifrost.example.internal`). |
+| `BIFROST_ADMIN_USER` | Yes | Bifrost admin/read username for `GET /api/routing/rules` and `/api/governance/virtual-keys`. |
+| `BIFROST_ADMIN_PASSWORD` | Yes | Bifrost admin/read password (mount from Secret Manager / K8s Secret). |
+| `BIFROST_CLASSIFIER_VK` | Only for `/agy-auto` | Standard Bifrost Virtual Key allowed to call `AGY_CLASSIFIER_MODEL` (default `vertex/gemini-3.8-flash`). |
+| `AGY_AUTO_SIMPLE_MODEL` / `MEDIUM` / `COMPLEX` | Only for `/agy-auto` | Target `agy` model slugs for each complexity tier (e.g. `gemini-3.8-flash-low`, `gemini-4-hydrogen-medium`, `gemini-pro-orchestrator`). |
+
+Then set `"policyResolverUrl": "https://agy-receipt-echo-<HASH>-uc.a.run.app"` (or `export BIFROST_POLICY_RESOLVER_URL=...`) in OpenCode's plugin options. Each developer turn will resolve routing cleanly via `POST /resolve` and write **exactly 1 green `200` row** in Bifrost LLM Logs.
 
 ---
 

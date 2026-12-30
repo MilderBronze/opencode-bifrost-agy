@@ -56,6 +56,8 @@ export interface BifrostAgyPluginOptions {
   /** Optional Basic Auth user/password for reading Central Bifrost /api/routing/rules in central-bifrost mode */
   bifrostPolicyUser?: string;
   bifrostPolicyPassword?: string;
+  /** Optional URL of agy-receipt-echo's server-side /resolve endpoint (env BIFROST_POLICY_RESOLVER_URL) for zero-admin-password, zero-502 central routing */
+  policyResolverUrl?: string;
   /** Fallback concrete agy model slug when Central Bifrost rules API is not exposed to workstations */
   defaultAgyPolicyModel?: string;
   /** Optional map of custom slash-command / model alias slugs (e.g. "agy-reasoning") -> live agy model slug */
@@ -213,6 +215,7 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
   const legacyMeta = legacyAuth["bifrost-agy"]?.metadata || {};
 
   let bifrostUrl = "";
+  let policyResolverUrl = "";
   let gcpProjectId = "";
   let gcpLocation = "global";
   let baicodeUserTier = "gcp-ge-plus-tier";
@@ -270,6 +273,18 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
         process.env.BIFROST_URL ||
         "http://127.0.0.1:8080"
     ).replace(/\/+$/, "");
+
+    policyResolverUrl = String(
+      opts.policyResolverUrl ||
+        strMeta(meta, "policyResolverUrl") ||
+        legacyMeta.policyResolverUrl ||
+        process.env.BIFROST_POLICY_RESOLVER_URL ||
+        process.env.AGY_RESOLVE_URL ||
+        ""
+    )
+      .trim()
+      .replace(/\/+$/, "")
+      .replace(/\/(v1\/)?resolve$/, "");
 
     gcpProjectId = String(
       opts.gcpProjectId ||
@@ -582,13 +597,13 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
     return [];
   }
 
-  async function probeCentralResolvedModel(
+  async function resolveViaPolicyService(
     requestedSlug: string,
     messages: any[],
     callerVk: string,
     reqHeaders: Headers
   ): Promise<string> {
-    if (!bifrostUrl || !callerVk || !requestedSlug) return "";
+    if (!policyResolverUrl || !callerVk || !requestedSlug) return "";
     try {
       const recent = messages
         .filter((m) => m && (m.role === "user" || m.role === "assistant"))
@@ -598,40 +613,36 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
           content: extractText(m.content).slice(0, 2000),
         }))
         .filter((m) => m.content.trim().length > 0);
-      const probeMessages = recent.length > 0 ? recent : [{ role: "user", content: "hello" }];
-      const headers: Record<string, string> = {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${callerVk}`,
-        "x-bf-vk": callerVk,
-      };
-      const sessionId = reqHeaders.get("x-opencode-session-id") || reqHeaders.get("x-opencode-session");
-      if (sessionId) {
-        headers["x-opencode-session-id"] = sessionId;
-        headers["x-opencode-session"] = sessionId;
-      }
-      const resp = await fetch(`${bifrostUrl}/v1/chat/completions`, {
+      const forwardHeaders: Record<string, string> = {};
+      reqHeaders.forEach((value, key) => {
+        const lower = key.toLowerCase();
+        if (lower.startsWith("x-opencode-") || lower.startsWith("x-agy-") || lower.startsWith("x-tier")) {
+          forwardHeaders[lower] = value;
+        }
+      });
+      const resp = await fetch(`${policyResolverUrl}/resolve`, {
         method: "POST",
-        headers,
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${callerVk}`,
+          "x-bf-vk": callerVk,
+        },
         body: JSON.stringify({
-          model: `agy-cli/${requestedSlug}`,
-          messages: probeMessages,
-          max_tokens: 1,
-          stream: false,
+          model: requestedSlug,
+          messages: recent,
+          headers: forwardHeaders,
         }),
         signal: AbortSignal.timeout(8_000),
       });
-      const rawResolved = (
-        resp.headers.get("x-bifrost-resolved-model") ||
-        resp.headers.get("x-bifrost-routing-info-model") ||
-        ""
-      ).trim();
-      await resp.body?.cancel().catch(() => {});
+      if (!resp.ok) return "";
+      const data = (await resp.json()) as { resolved_model?: string };
+      const rawResolved = String(data?.resolved_model || "").trim();
       const resolvedSlug = rawResolved.includes("/") ? rawResolved.split("/").pop()!.trim() : rawResolved;
       if (resolvedSlug && resolvedSlug !== requestedSlug) {
         return resolvedSlug;
       }
     } catch {
-      // Fall back to static central routing rules or defaultAgyPolicyModel
+      // Fall back to direct /api/routing/rules (if configured) or defaultAgyPolicyModel
     }
     return "";
   }
@@ -998,11 +1009,11 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
             { status: vkCheck.status === 401 || vkCheck.status === 403 ? vkCheck.status : 502 }
           );
         }
-        const probedTarget = !catalog[requestedModel]
-          ? await probeCentralResolvedModel(requestedModel, messages, callerVk, req.headers)
+        const resolverTarget = !catalog[requestedModel]
+          ? await resolveViaPolicyService(requestedModel, messages, callerVk, req.headers)
           : "";
         const centralTarget =
-          probedTarget || (await resolveCentralPolicyModel(requestedModel, catalog, callerVk, req.headers));
+          resolverTarget || (await resolveCentralPolicyModel(requestedModel, catalog, callerVk, req.headers));
         const targetSlug = centralTarget || configuredAliasTarget || requestedModel;
         if (!vkCheck.allowed.has("*") && !vkCheck.allowed.has(targetSlug)) {
           return Response.json(
@@ -1447,6 +1458,7 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
       baicode_user_tier: baicodeUserTier,
       permission_mode: permissionMode,
       bifrost_url: bifrostUrl,
+      policy_resolver_url: policyResolverUrl || null,
       bifrost_vk_agy_http_status: vkStatus.status,
       bifrost_allowed_agy_models: vkStatus.allowed.size,
       active_cached_conversations: sessionMap.size,
@@ -1725,6 +1737,7 @@ function formatDoctorMarkdown(report: Record<string, unknown>): string {
     ["`BAICODE_USER_TIER` (Metrics)", `\`${report.baicode_user_tier}\``],
     ["Permission Mode", `\`${report.permission_mode}\``],
     ["Bifrost Gateway URL", `\`${report.bifrost_url}\``],
+    ...(report.policy_resolver_url ? [["Policy Resolver URL (`/resolve`)", `\`${report.policy_resolver_url}\``]] : []),
     ["Bifrost `/agy` VK Status", `HTTP \`${report.bifrost_vk_agy_http_status}\` (\`${report.bifrost_allowed_agy_models}\` allowed models)`],
     ["Cached `agy` Conversations (15m TTL)", `\`${report.active_cached_conversations}\``],
   ];

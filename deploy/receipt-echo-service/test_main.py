@@ -19,6 +19,7 @@ class FakeBifrostHandler(BaseHTTPRequestHandler):
     vks: list[dict] = []
     classifier_reply: str = "MEDIUM"
     agy_completions_hits: int = 0
+    list_models_hits: int = 0
 
     def log_message(self, fmt: str, *args) -> None:
         return
@@ -34,6 +35,7 @@ class FakeBifrostHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         auth = self.headers.get("Authorization", "")
         if self.path == "/v1/models":
+            FakeBifrostHandler.list_models_hits += 1
             if auth == "Bearer sk-valid-vk":
                 self._send(
                     200,
@@ -159,6 +161,7 @@ class ReceiptEchoResolveTests(unittest.TestCase):
 
     def setUp(self) -> None:
         FakeBifrostHandler.agy_completions_hits = 0
+        FakeBifrostHandler.list_models_hits = 0
 
     def test_healthz_reports_resolver_enabled(self) -> None:
         with urllib.request.urlopen(f"{self.echo_base}/healthz", timeout=5) as resp:
@@ -187,6 +190,7 @@ class ReceiptEchoResolveTests(unittest.TestCase):
         self.assertEqual(body["source"], "routing_rule")
         self.assertEqual(body["rule_id"], "rule-agy-medium")
         self.assertEqual(FakeBifrostHandler.agy_completions_hits, 0)
+        self.assertEqual(FakeBifrostHandler.list_models_hits, 0)
 
     def test_resolve_vk_scoped_and_header_rule(self) -> None:
         status, body = post_json(

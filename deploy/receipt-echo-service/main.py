@@ -72,9 +72,8 @@ class PolicyResolver:
         self.tier_models = {k: v.strip() for k, v in (tier_models or {}).items() if v and v.strip()}
 
         self._lock = threading.Lock()
-        self._vk_allow_cache: dict[str, tuple[float, set[str]]] = {}
         self._rules_cache: tuple[float, list[dict]] = (0.0, [])
-        self._vk_id_cache: tuple[float, dict[str, str]] = (0.0, {})
+        self._vks_cache: tuple[float, list[dict]] = (0.0, [])
         self._session_tiers: dict[str, tuple[float, str]] = {}
 
     @property
@@ -121,33 +120,44 @@ class PolicyResolver:
         token = base64.b64encode(f"{self.admin_user}:{self.admin_password}".encode("utf-8")).decode("ascii")
         return f"Basic {token}"
 
+    def _fetch_virtual_keys(self) -> tuple[int, list[dict]]:
+        now = time.time()
+        with self._lock:
+            if self._vks_cache[1] and now - self._vks_cache[0] < 30.0:
+                return 200, list(self._vks_cache[1])
+        if not self.admin_user or not self.admin_password:
+            return 503, []
+        status, body = self._http_json(
+            "GET",
+            f"{self.bifrost_url}/api/governance/virtual-keys",
+            {"Authorization": self._basic_auth_header()},
+            timeout=5.0,
+        )
+        if status != 200:
+            return status, []
+        if isinstance(body, list):
+            vks = [v for v in body if isinstance(v, dict)]
+        elif isinstance(body, dict):
+            raw = body.get("virtual_keys") or body.get("data") or []
+            vks = [v for v in raw if isinstance(v, dict)]
+        else:
+            vks = []
+        with self._lock:
+            self._vks_cache = (now, list(vks))
+        return 200, vks
+
     def validate_vk(self, vk: str) -> tuple[int, set[str], str]:
         if not vk:
             return 401, set(), "Missing Virtual Key"
-        now = time.time()
-        with self._lock:
-            cached = self._vk_allow_cache.get(vk)
-            if cached and now - cached[0] < 60.0:
-                return 200, set(cached[1]), ""
-
-        status, body = self._http_json(
-            "GET",
-            f"{self.bifrost_url}/v1/models",
-            {"Authorization": f"Bearer {vk}", "x-bf-vk": vk},
-            timeout=5.0,
-        )
-        if status != 200 or not isinstance(body, dict):
-            msg = body if isinstance(body, str) else json.dumps(body)
-            return status, set(), msg
-
-        allowed: set[str] = set()
-        for item in body.get("data") or []:
-            mid = str((item or {}).get("id") or "")
-            if mid.startswith("agy-cli/"):
-                allowed.add(mid[len("agy-cli/") :])
-        with self._lock:
-            self._vk_allow_cache[vk] = (now, set(allowed))
-        return 200, allowed, ""
+        status, vks = self._fetch_virtual_keys()
+        if status != 200:
+            return 502, set(), f"Failed to verify Virtual Key against Bifrost governance API (HTTP {status})"
+        for item in vks:
+            if str(item.get("value") or "") == vk:
+                if item.get("is_active") is False:
+                    return 403, set(), "Virtual Key is inactive"
+                return 200, set(), ""
+        return 401, set(), "Invalid Virtual Key"
 
     def _fetch_routing_rules(self) -> list[dict]:
         now = time.time()
@@ -176,33 +186,15 @@ class PolicyResolver:
         return rules
 
     def _resolve_caller_vk_id(self, caller_vk: str) -> str:
-        if not caller_vk or not self.admin_user or not self.admin_password:
+        if not caller_vk:
             return ""
-        now = time.time()
-        with self._lock:
-            if self._vk_id_cache[1] and now - self._vk_id_cache[0] < 30.0:
-                return self._vk_id_cache[1].get(caller_vk, "")
-        status, body = self._http_json(
-            "GET",
-            f"{self.bifrost_url}/api/governance/virtual-keys",
-            {"Authorization": self._basic_auth_header()},
-            timeout=5.0,
-        )
+        status, vks = self._fetch_virtual_keys()
         if status != 200:
             return ""
-        if isinstance(body, list):
-            vks = body
-        elif isinstance(body, dict):
-            vks = body.get("virtual_keys") or body.get("data") or []
-        else:
-            vks = []
-        mapping: dict[str, str] = {}
         for item in vks:
-            if isinstance(item, dict) and item.get("value") and item.get("id"):
-                mapping[str(item["value"])] = str(item["id"])
-        with self._lock:
-            self._vk_id_cache = (now, mapping)
-        return mapping.get(caller_vk, "")
+            if str(item.get("value") or "") == caller_vk and item.get("id"):
+                return str(item["id"])
+        return ""
 
     def match_routing_rule(
         self,

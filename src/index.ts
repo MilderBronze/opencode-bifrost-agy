@@ -512,7 +512,7 @@ function createBridgeRuntime(initialDirectory: string, rawOptions: Record<string
   async function validateCentralVirtualKey(vk: string): Promise<{ status: number; allowed: Set<string>; error: string }> {
     const now = Date.now();
     const cached = vkAllowCache.get(vk);
-    if (cached && now - cached.ts < 60_000) {
+    if (cached && now - cached.ts < 900_000) {
       return { status: 200, allowed: new Set(cached.allowed), error: "" };
     }
     try {
